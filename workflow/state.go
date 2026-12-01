@@ -41,7 +41,7 @@ const (
 	BPPositionAfter  BPPosition = "after"
 )
 
-// DAGMeta is the meta record stored in the state store (key: <dag_id>/meta).
+// DAGMeta is the meta record stored in the state store (key: <dag_id>.meta).
 type DAGMeta struct {
 	ID            string            `json:"id"`
 	Status        DAGStatus         `json:"status"`
@@ -68,7 +68,7 @@ type DAGMeta struct {
 	Labels []string `json:"labels,omitempty"`
 }
 
-// StepRecord is stored per-step (key: <dag_id>/step/<step_id>).
+// StepRecord is stored per-step (key: <dag_id>.step.<step_id>).
 //
 // Dependency model:
 //   - Deps: required deps. Step waits until each is terminal. If any ends as
@@ -123,7 +123,7 @@ func (s StepRecord) IsTerminal() bool {
 }
 
 // SignalRecord is the durable record of one delivered signal (key:
-// <dag_id>/signal/<base64url(name)>). Created exactly once by Signal()
+// <dag_id>.signal.<base64url(name)>). Created exactly once by Signal()
 // (first-wins, kv.Create), never mutated, deleted only by DeleteDAG. The
 // immutability is load-bearing: duplicate step enqueues are collapsed by
 // Nats-Msg-Id dedupe, which requires every enqueue attempt to resolve the

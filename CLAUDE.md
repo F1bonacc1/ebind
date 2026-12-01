@@ -29,10 +29,10 @@ See `task/registry.go::Register` and `task/registry.go::Describe`.
 ### 2. State lives in NATS KV; streams carry events and tasks
 
 **KV bucket `ebind-dags`** (workflow only):
-- `<dag_id>/meta` — DAG-level metadata (status, default policy, immutable Labels)
-- `<dag_id>/step/<step_id>` — StepRecord (fn name, unresolved Refs in args, deps, status, retry policy, and on failure `error_kind` + `error_message`)
-- `<dag_id>/result/<step_id>` — raw result bytes
-- `<dag_id>/signal/<base64url(name)>` — SignalRecord (raw name + payload + delivered_at); name is base64url-encoded ONLY in the key (arbitrary user text vs. KV charset + scan-collision safety) — never decode the key, the record carries the name
+- `<dag_id>.meta` — DAG-level metadata (status, default policy, immutable Labels)
+- `<dag_id>.step.<step_id>` — StepRecord (fn name, unresolved Refs in args, deps, status, retry policy, and on failure `error_kind` + `error_message`)
+- `<dag_id>.result.<step_id>` — raw result bytes
+- `<dag_id>.signal.<base64url(name)>` — SignalRecord (raw name + payload + delivered_at); name is base64url-encoded ONLY in the key (arbitrary user text vs. KV charset + scan-collision safety) — never decode the key, the record carries the name
 
 **JetStream streams:**
 - `EBIND_TASKS` (WorkQueuePolicy) — task envelopes consumed by workers.
@@ -102,6 +102,7 @@ workflow/
   nats.go                NewFromNATS convenience constructor
   step.go                Step + StepOption
   dag.go                 DAG builder, Submit, cycle detection
+  scope.go               Builder interface (sealed) + Scope/Path: build-time fragments; validateStepID (Submit's step-ID check)
   scheduler.go           handleEvent + watchLeadership + sweep
   breakpoint.go          per-step breakpoints: ComputeBreakpoints, ListBreakpoints, ResumeBreakpoint, ReleaseStep
   breakpoint_runtime.go  ArmBreakpoints/DisarmBreakpoints (runtime arming) + BPFence token helpers + sweep repair
@@ -143,8 +144,9 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/release_step_test.go`, `workflow/start_paused_test.go`, `workflow/wait_breakpoint_test.go`, `workflow/matcher_gate_test.go`, `workflow/submit_hook_test.go`
   - `workflow/breakpoint_runtime_test.go` (arm/disarm, fence tokens, stale-meta stores, sweep repair), `workflow/breakpoint_race_test.go` (arm vs. completion, 500 interleavings)
   - `workflow/signal_test.go` (pure gate/ResolveArgs tests + fakes-driven Signal/scheduler tests)
+  - `workflow/scope_test.go` (scope prefixing/nesting, scope option order, scope-name and step-ID validation, nothing persisted on rejection)
 - **Integration** — real in-process NATS via `embed.StartNode`:
-  - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`
+  - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
   - `worker/heartbeat_test.go` (lease: long handler, dead worker, frozen connection via `testutil.Proxy`, Nak delay, drain, claim-durable AckWait)
 - **Cluster integration** — 3-node in-process cluster:
   - `embed/cluster_test.go`
@@ -300,8 +302,44 @@ release path touches another fence's state. Terminal DAGs: `Signal` no-ops witho
 would inherit them). Roots get a signals snapshot at Submit (`dag.go`) since
 they bypass the scheduler gate.
 
+### Fragments: build-time composition; scopes namespace step IDs only
+Reusable sub-graphs are plain functions over `workflow.Builder`, which `*DAG`
+and the scopes from `Scope(name, opts...)` implement. They exist only while
+building: a scope prefixes step IDs with `name/` and applies its options, and
+everything else is the one DAG (one meta, one status, one cancel/pause, one
+set of labels). There is no child-DAG lifecycle and no wire, KV or scheduler
+change. Invariants:
+- **Scope options apply outer, inner, then the step's own**, as plain
+  StepOption calls through `addStep`. Single-value options are overridden by
+  the step's own; list options accumulate. A scope's `WithStepRetry` beats the
+  DAG's `WithRetry` because `addStep` applies the DAG default only when the
+  policy is still nil.
+- **Errors are deferred to `Submit`.** An invalid scope name or an empty local
+  ID is recorded on the DAG (`buildErr`, first one wins) and returned by
+  `Submit` before anything else, so fragment code has no error handling. A
+  duplicate full ID still panics, like `DAG.Step`.
+- **`Submit` checks every step ID before persisting anything**
+  (`validateStepID`): `[-/_=.a-zA-Z0-9]`, no leading/trailing `.`, no `..`,
+  not `meta`, not `*.meta`. Before v0.12.0 a bad ID failed at `PutStep`, after
+  meta and earlier steps were already written. `meta`/`*.meta` collide with DAG
+  meta keys in `ListDAGs` (the step key is `<dag>.step.<id>`). MemStore does no
+  key validation, so this check is the only thing that makes MemStore tests
+  reject bad IDs. Dynamic steps (`ContextDAG`) are not checked: an ID NATS
+  rejects fails its single `PutStep` cleanly, but `meta`/`*.meta` still slip
+  through there.
+- **Scope names are `[A-Za-z0-9_=-]+`**: no `/` (a scope can't forge a nested
+  path) and no `.` (KV key and subject token separator).
+- **Signal names and breakpoint labels are not scoped.** Per-instance signals
+  are explicit: `path.Join(b.Path(), name)`. Never auto-prefix them: signal
+  names are an external contract (`Signal`, `ebctl dag signal`).
+- **Builder is sealed** (unexported `sealedBuilder`): add methods freely. An
+  in-handler builder over `ContextDAG` would record errors on its own
+  concrete type; fragment code never sees errors.
+- Step globs don't cross `/`; whole-scope stops use a label declared via scope
+  options (`Scope(n, BreakBefore(n))`), not a new matcher kind.
+
 ### Submit order: validate, hooks, validate options, then claim
-`DAG.Submit` validates structure under `d.mu`, releases it, runs the `SubmitHook`s (they may do I/O; their options go after the caller's), validates the merged options, and only then re-takes the lock and sets `submitted` (re-checking it: two concurrent Submits of one `*DAG`, one wins). A hook or option error therefore persists nothing and leaves the DAG resubmittable. Hooks get a copy of the provisional meta (ID, Labels, DefaultPolicy, CreatedAt). Dynamic steps never pass through Submit; matchers armed by a hook still gate them.
+`DAG.Submit` validates structure (build errors, step IDs, cycles, per-step options) under `d.mu`, releases it, runs the `SubmitHook`s (they may do I/O; their options go after the caller's), validates the merged options, and only then re-takes the lock and sets `submitted` (re-checking it: two concurrent Submits of one `*DAG`, one wins). A hook or option error therefore persists nothing and leaves the DAG resubmittable. Hooks get a copy of the provisional meta (ID, Labels, DefaultPolicy, CreatedAt). Dynamic steps never pass through Submit; matchers armed by a hook still gate them.
 
 ### Operator tools open, never create-or-update
 `NewFromNATS`/`NewNatsStore`/`NewNatsBus` use `CreateOrUpdate*`, which rewrites the whole bucket/stream config (replicas included) to whatever the caller passes. Only the deployment that owns the infrastructure (workers) may call them. `ebctl` and any other tool that attaches to a running deployment must use `OpenFromNATS` (`OpenNatsStore`/`OpenNatsBus`), which opens existing resources and errors if they are missing. Before v0.9 ebctl defaulted `--replicas 1` through the create path and silently scaled R=3 deployments to R=1. Regression test: `cmd/ebctl/open_only_test.go`.

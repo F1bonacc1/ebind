@@ -150,6 +150,7 @@ type DAG struct {
 	labels        []string   // immutable topic tags (WithLabels)
 	mu            sync.Mutex // guards dynamic AddStep post-Submit
 	submitted     bool
+	buildErr      error // first error recorded while building (Scope); returned by Submit
 }
 
 // New constructs an empty DAG. Build it with Step() then Submit().
@@ -421,6 +422,11 @@ func (d *DAG) detectCycles() error {
 // WithActiveBreakpoints arms step breakpoints for this execution, and
 // StartPaused submits it paused so nothing runs until Resume.
 //
+// Validation runs before anything is persisted: an error recorded while
+// building (an invalid Scope name, ErrInvalidScopeName), every step ID
+// (ErrInvalidStepID, which lists the allowed form), cycles and unknown
+// deps, and per-step option checks.
+//
 // Submit hooks registered with Workflow.UseSubmitHook run after validation
 // and before anything is persisted; their options are applied after opts. If
 // a hook or the merged options fail, nothing is persisted and the DAG can be
@@ -432,9 +438,19 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		d.mu.Unlock()
 		return fmt.Errorf("workflow: DAG %s already submitted", d.id)
 	}
+	if d.buildErr != nil {
+		d.mu.Unlock()
+		return d.buildErr
+	}
 	if len(d.steps) == 0 {
 		d.mu.Unlock()
 		return fmt.Errorf("workflow: DAG has no steps")
+	}
+	for _, s := range d.steps {
+		if err := validateStepID(s.id); err != nil {
+			d.mu.Unlock()
+			return err
+		}
 	}
 	if err := d.detectCycles(); err != nil {
 		d.mu.Unlock()
