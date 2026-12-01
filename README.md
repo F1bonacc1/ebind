@@ -147,6 +147,36 @@ Key behaviors:
 - `workflow.OnTarget("gpu")` and friends - pin steps to specific workers (see below).
 - `workflow.SignalRef("approval")` / `workflow.WaitForSignal(...)` - gate a step on an external event; `workflow.Signal` delivers it with a payload (see below).
 - `workflow.BreakBefore("label")` / `workflow.BreakAfter("label")` - per-step breakpoints (see below).
+- `d.Scope("node-a")` - compose a DAG from reusable sub-graphs (fragments) at build time (see below).
+- Step IDs are checked by `Submit` before anything is stored: `[-/_=.a-zA-Z0-9]`, no leading, trailing or doubled `.`, and not `meta` or ending in `.meta` (`ErrInvalidStepID`).
+
+### Reusable fragments
+
+Compose a DAG from reusable sub-graphs at build time. A fragment is a plain function that takes a `workflow.Builder` (which `*DAG` implements), adds steps with fragment-local IDs, and returns the step callers depend on. `d.Scope("name")` prefixes every step added through it with `name/`:
+
+```go
+func Provision(b workflow.Builder, region workflow.Ref) *workflow.Step {
+    vm := b.Step("alloc", Allocate, region)
+    return b.Step("boot", Boot, vm.Ref())
+}
+
+d := workflow.New()
+region := d.Step("pick-region", PickRegion)
+a := Provision(d.Scope("node-a"), region.Ref())                               // node-a/alloc, node-a/boot
+b := Provision(d.Scope("node-b", workflow.OnTarget("rack-2")), region.Ref())  // option for every node-b step
+d.Step("report", Report, a.Ref(), b.Ref())
+```
+
+- **Still one DAG.** A fragment's steps share the DAG's status, cancel, pause and labels; there is no separate child-workflow lifecycle.
+- **Scopes nest** (`node-a/pkgs/base`), so fragments can call fragments. Scope options apply outer scope first, then inner, then the step's own: single-value options (`WithStepRetry`, `Optional`, placement) are overridden by the step's own, list options (`After`, `AfterAny`, `WaitForSignal`, `BreakBefore`/`BreakAfter`) accumulate. A scope's `WithStepRetry` overrides the DAG's `WithRetry`.
+- Scope names are `[A-Za-z0-9_=-]+`; an invalid one fails `Submit` with `ErrInvalidScopeName`, and nothing is stored. A duplicate full step ID panics, as with `DAG.Step`.
+- A fragment with several outputs returns them all; callers order on them with `After(outs...)`.
+- **Scopes namespace step IDs only.** Signal names and breakpoint labels stay DAG-wide: two instances waiting on `approved` are both released by one `Signal`. For one signal per instance use the scope's path: `WaitForSignal(path.Join(b.Path(), "approved"))` (`Path()` is `""` on the DAG itself).
+- **Breakpoints:** `BeforeStep("node-a/*")` matches one level, because `*` does not cross `/`. To stop every step of a scope at any depth, declare a label on it and arm that: `d.Scope("node-a", workflow.BreakBefore("node-a"))` with `WithActiveBreakpoints("node-a")`. Each step stops in turn; `ResumeBreakpoint` continues what is stopped now.
+- **A scope-wide `Optional` does not make a fragment safely optional:** a failure inside it skips the fragment's output, and a step outside that takes the output with `Ref` is then skipped too, which fails the DAG unless it is itself optional. Consume an optional fragment's output with `RefOrDefault` or `AfterAny`.
+- **Test a fragment without NATS:** submit to `workflow.NewWorkflow(workflow.NewMemStore(), workflow.NewMemBus(), enq)` with a no-op `Enqueuer`, then check `wf.Store.ListSteps(ctx, d.ID())`. `Submit` runs the same validation as in production.
+
+See [`examples/21-workflow-fragments`](./examples/21-workflow-fragments): a nested fragment instantiated twice, a structure test without NATS, and a scope-wide breakpoint.
 
 ### Signals - human-in-the-loop & external events
 
@@ -382,7 +412,7 @@ cmd/ebctl/    operator CLI: inspect DAGs/steps/results, DLQ, streams
 
 ## Examples
 
-[`examples/`](./examples) holds 20 self-contained runnable programs, each starting its own embedded NATS - from basic enqueue/await through retries, middleware, and cluster HA to every workflow feature (fan-out, optional steps, dynamic steps, temporal deps, placement, cancel, pause/resume, breakpoints, breakpoint matchers and runtime arming, submit hooks, label queries, signals). Start with the [index](./examples/README.md).
+[`examples/`](./examples) holds 21 self-contained runnable programs, each starting its own embedded NATS - from basic enqueue/await through retries, middleware, and cluster HA to every workflow feature (fan-out, optional steps, dynamic steps, temporal deps, placement, cancel, pause/resume, breakpoints, breakpoint matchers and runtime arming, submit hooks, label queries, signals, reusable fragments). Start with the [index](./examples/README.md).
 
 ## Development
 

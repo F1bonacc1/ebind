@@ -29,8 +29,19 @@ var ErrSignalNotFound = errors.New("workflow: signal not found")
 // ErrCycle is returned by DAG.Submit if the graph contains a cycle.
 var ErrCycle = errors.New("workflow: cycle detected")
 
-// ErrDuplicateStep is returned by DAG.Step when the step ID is already used.
+// ErrDuplicateStep is returned by DAGState.AddStep when the step ID is already
+// used. DAG.Step and DAG.StepOpts panic on a duplicate ID instead.
 var ErrDuplicateStep = errors.New("workflow: duplicate step ID")
+
+// ErrInvalidStepID is returned (wrapped) by DAG.Submit, before anything is
+// persisted, for a step ID the store cannot hold: empty, a character outside
+// [-/_=.a-zA-Z0-9], a leading or trailing '.', "..", or "meta" / a ".meta"
+// suffix (which collides with DAG meta keys).
+var ErrInvalidStepID = errors.New("workflow: invalid step ID")
+
+// ErrInvalidScopeName is returned (wrapped) by DAG.Submit when Builder.Scope
+// was called with a name that is not [A-Za-z0-9_=-]+.
+var ErrInvalidScopeName = errors.New("workflow: invalid scope name")
 
 // ErrStaleRevision is returned by stores when a CAS operation finds a newer revision.
 var ErrStaleRevision = errors.New("workflow: stale revision")
