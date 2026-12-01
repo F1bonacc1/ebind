@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/f1bonacc1/ebind/task"
@@ -58,6 +59,11 @@ func (c *ContextDAG) Step(id string, fn any, args ...any) (*Step, error) {
 // AfterAny, BreakBefore, BreakAfter).
 // The new step implicitly depends on the currently-running step, plus any explicit
 // Refs in args and any explicit After()/AfterAny() upstream steps.
+//
+// Retry policy follows the same rule as build-time steps: WithStepRetry wins;
+// otherwise the step inherits the DAG's WithRetry default; with neither, the
+// worker's Options.DefaultRetryPolicy applies. (Through v0.11.0, dynamic steps
+// ignored the DAG's WithRetry default and always fell back to the worker's.)
 func (c *ContextDAG) StepOpts(id string, fn any, opts []StepOption, args ...any) (*Step, error) {
 	meta, _, err := c.wf.Store.GetMeta(context.Background(), c.dagID)
 	if err != nil {
@@ -74,6 +80,14 @@ func (c *ContextDAG) StepOpts(id string, fn any, opts []StepOption, args ...any)
 	s := &Step{id: id, fn: fn, args: args}
 	for _, opt := range opts {
 		opt(s)
+	}
+	// Same rule as build-time DAG.addStep: a step without WithStepRetry
+	// inherits the DAG's WithRetry default. DefaultPolicy is immutable after
+	// Submit, so the possibly-stale direct-get meta above is good enough.
+	if s.policy == nil && meta.DefaultPolicy != nil {
+		pc := *meta.DefaultPolicy
+		pc.NonRetryableErrorKinds = slices.Clone(pc.NonRetryableErrorKinds)
+		s.policy = &pc
 	}
 	if err := validateStepBreakpoints(s); err != nil {
 		return nil, err

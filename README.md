@@ -137,7 +137,7 @@ Key behaviors:
 - `b.RefOrDefault(v)` - `combine` runs with `v` substituted if `enrich` fails or is skipped.
 - `workflow.After(steps...)` / `workflow.AfterAny(steps...)` - temporal-only ordering when the handler doesn't consume upstream output: `After` cascade-skips on upstream failure, `AfterAny` runs regardless (best-effort/cleanup steps).
 - `workflow.Optional()` - `enrich`'s failure does not fail the DAG.
-- `workflow.WithRetry(policy)` - per-DAG default retry; `workflow.WithStepRetry(policy)` overrides per-step.
+- `workflow.WithRetry(policy)` - per-DAG default retry, also applied to steps added dynamically via `FromContext`; `workflow.WithStepRetry(policy)` overrides per-step. Steps with neither use the worker's `DefaultRetryPolicy`.
 - `workflow.WithLabels("billing", "nightly")` - immutable topic tags for querying workflow history (see below).
 - From inside a handler, `workflow.FromContext(ctx).Step(...)` adds more steps dynamically.
 - `workflow.Pause` / `workflow.Resume` - graceful whole-DAG pause: in-flight steps drain, pending steps are fenced.
