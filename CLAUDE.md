@@ -90,9 +90,10 @@ workflow/
   errors.go              ErrStepFailed, ErrStepSkipped sentinels
   ref.go                 Ref type + ResolveArgs (pure substitution)
   state.go               DAGState + MarkDone/MarkFailed/MarkSkipped (pure)
-  store.go               StateStore interface (GetMetaLatest: leader read) + DAGChange (WatchDAG stream item)
+  store.go               StateStore interface (GetMetaLatest: leader read; CreateDAG: atomic DAG create) + DAGChange (WatchDAG stream item)
   store_mem.go           In-memory impl (tests + exported for external use)
   store_nats.go          JetStream KV impl
+  store_nats_batch.go    CreateDAG as one atomic batch; kvStreamConfig + openOrCreateBucket (create with allow_atomic)
   events.go              EventBus interface + Event types
   events_mem.go          Channel-based impl for tests
   events_nats.go         JetStream events impl
@@ -145,13 +146,17 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/breakpoint_runtime_test.go` (arm/disarm, fence tokens, stale-meta stores, sweep repair), `workflow/breakpoint_race_test.go` (arm vs. completion, 500 interleavings)
   - `workflow/signal_test.go` (pure gate/ResolveArgs tests + fakes-driven Signal/scheduler tests)
   - `workflow/scope_test.go` (scope prefixing/nesting, scope option order, scope-name and step-ID validation, nothing persisted on rejection)
+  - `workflow/submit_atomic_test.go` (create failure, lost commit reply + retry, ctx canceled before/after commit, root enqueue failure, size limit)
 - **Integration** — real in-process NATS via `embed.StartNode`:
+  - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
   - `worker/heartbeat_test.go` (lease: long handler, dead worker, frozen connection via `testutil.Proxy`, Nak delay, drain, claim-durable AckWait)
 - **Cluster integration** — 3-node in-process cluster:
   - `embed/cluster_test.go`
 - **Cluster chaos e2e** (build tag `e2e`, excluded from `make test`) — every supported operation on a 3-node cluster at R=3, with node kill + restart injected mid-workflow:
   - `e2e/cluster_e2e_test.go`
+  - `e2e/bucket_startup_race_e2e_test.go` (9 processes create the bucket at once on a fresh cluster, 5 rounds: converges to R=3 + atomic publish)
+  - `e2e/atomic_submit_e2e_test.go` (900-step Submits across a KV stream-leader kill: every DAG complete or absent)
   - `e2e/lease_e2e_test.go` (heartbeat lease across a kill of the worker's node and of its consumer leader; dead-worker takeover)
 
 Run patterns:
@@ -340,6 +345,49 @@ change. Invariants:
 
 ### Submit order: validate, hooks, validate options, then claim
 `DAG.Submit` validates structure (build errors, step IDs, cycles, per-step options) under `d.mu`, releases it, runs the `SubmitHook`s (they may do I/O; their options go after the caller's), validates the merged options, and only then re-takes the lock and sets `submitted` (re-checking it: two concurrent Submits of one `*DAG`, one wins). A hook or option error therefore persists nothing and leaves the DAG resubmittable. Hooks get a copy of the provisional meta (ID, Labels, DefaultPolicy, CreatedAt). Dynamic steps never pass through Submit; matchers armed by a hook still gate them.
+
+### Submit is one atomic commit
+`DAG.Submit` builds every record first, then commits the meta and all step
+records with one `StateStore.CreateDAG` call: on NatsStore a JetStream atomic
+batch (`store_nats_batch.go`), each message create-only via
+`Nats-Expected-Last-Subject-Sequence`. So no scheduler, sweep or reader ever
+sees part of a DAG. Invariants:
+- **Never add a pre-commit write outside the batch.** Anything a new feature
+  must persist with the DAG (e.g. an exclusive-key claim, #47) goes into
+  `DAGCreate` and the same batch.
+- **Create-only vs. tombstones.** A deleted key keeps its delete marker as last
+  message, which expected sequence 0 rejects; on `wrong last sequence`
+  CreateDAG reads every key from the leader once, and a live key is a real
+  conflict while a tombstone is expected at its own sequence (pinned
+  `WithDAGID` resubmitted after `DeleteDAG`).
+- **Step revisions come from the commit ack**: a batch is stored as
+  consecutive sequences ending at the ack's `seq`. Roots CAS from them, never
+  a read-back.
+- **Errors before the commit mean nothing was stored**: the server discards a
+  batch that never commits. The commit's reply is awaited on a detached
+  context; a lost reply is `ErrSubmitUncertain`, and a retry of the same
+  `*DAG` recognizes its own commit through `DAGMeta.SubmitID` (uuid per
+  `*DAG`, kept across retries). `submitted` is set only after a commit;
+  `inFlight` guards concurrent Submits of one `*DAG`.
+- **After the commit Submit returns nil.** Root dispatch runs on a detached
+  context; a root whose enqueue fails goes back to pending (the scheduler and
+  sweep only dispatch pending steps), and EventResumed wakes the scheduler.
+- **Limits.** Server `max_batch_size` (1000 messages) caps a DAG at 999 steps
+  (`Workflow.MaxSubmitBatch`, checked before hooks: `ErrDAGTooLarge`). At most
+  50 open batches per stream: `429 too many inflight` is retried with backoff.
+- **The flag.** `allow_atomic` lives on the bucket's stream, and
+  `KeyValueConfig` cannot set it: anything calling `CreateOrUpdateKeyValue`
+  resets it to false. `NewNatsStore` (`openOrCreateBucket`) creates the KV
+  stream itself from `kvStreamConfig` with the flag already on, so processes
+  starting together race only on an idempotent create and none writes the
+  config (an update-after-create made every racer's `UpdateStream` time out:
+  `TestBucketStartupRace`). It updates in place only for a bucket from an
+  older release or a replica change, and verifies the flag stuck
+  (nats-server < 2.12 drops it). `kvStreamConfig` must equal nats.go's
+  CreateKeyValue config (`TestKVStreamConfig_MatchesCreateKeyValue` fails on
+  drift after a nats.go upgrade). Releases before this one reset the flag on
+  start: CreateDAG retries `atomic publish is disabled` briefly, then returns
+  `ErrAtomicPublishDisabled`.
 
 ### Operator tools open, never create-or-update
 `NewFromNATS`/`NewNatsStore`/`NewNatsBus` use `CreateOrUpdate*`, which rewrites the whole bucket/stream config (replicas included) to whatever the caller passes. Only the deployment that owns the infrastructure (workers) may call them. `ebctl` and any other tool that attaches to a running deployment must use `OpenFromNATS` (`OpenNatsStore`/`OpenNatsBus`), which opens existing resources and errors if they are missing. Before v0.9 ebctl defaulted `--replicas 1` through the create path and silently scaled R=3 deployments to R=1. Regression test: `cmd/ebctl/open_only_test.go`.

@@ -377,6 +377,7 @@ See [CLAUDE.md](./CLAUDE.md) for the full architectural walk-through.
 | At-least-once delivery | JetStream `AckExplicitPolicy` + `MaxDeliver` |
 | Exactly-one enqueue on retries | JetStream `Nats-Msg-Id` dedupe with 5-min window |
 | State consistency | NATS KV `Update(key, val, expectedRev)` CAS |
+| All-or-nothing `Submit` | Meta and every step record commit in one JetStream atomic batch: nil means the whole DAG exists, an error means none of it does (`ErrSubmitUncertain`: retry the same `*DAG`, which converges). Up to 999 steps per DAG (`ErrDAGTooLarge`, `Workflow.MaxSubmitBatch`); needs nats-server 2.12+ |
 | Handler panics | `worker.Recover` middleware → `TaskError{Kind: "panic"}` |
 | Retry control | `task.RetryPolicy` on envelope (per-task), `worker.Options.DefaultRetryPolicy` fallback, optional `MaxDeliver` hard cap |
 | Non-retryable errors | `RetryPolicy.NonRetryableErrorKinds` OR `TaskError{Retryable: false}` |
@@ -394,6 +395,14 @@ worker that starts with a new value changes it for every worker on that
 consumer. During a rolling upgrade, shorten it only after every worker runs a
 version that heartbeats; until then an older worker's long task is redelivered
 while it still runs.
+
+**Atomic `Submit` and upgrades.** `NewFromNATS` (and `NewNatsStore`) enables
+atomic batch publish on the `ebind-dags` bucket. A process running an older
+ebind release rewrites the bucket config when it starts and turns it off
+again; `Submit` then fails with `ErrAtomicPublishDisabled` until a process of
+this release restarts. Upgrade every process that calls `NewFromNATS` before
+relying on `Submit`. `Submit` no longer depends on its context once the commit
+is sent, so a request-scoped context is safe.
 
 ## Package layout
 

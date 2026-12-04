@@ -14,6 +14,7 @@ import (
 func runStoreContract(t *testing.T, newStore func(t *testing.T) StateStore) {
 	runWatchDAGContract(t, newStore)
 	runGetMetaLatestContract(t, newStore)
+	runCreateDAGContract(t, newStore)
 
 	t.Run("PutMeta_CreateOnce", func(t *testing.T) {
 		s := newStore(t)

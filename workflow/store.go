@@ -30,6 +30,17 @@ type StateStore interface {
 	// already fenced (see ArmBreakpoints), and for read-modify-write of meta.
 	GetMetaLatest(ctx context.Context, dagID string) (DAGMeta, uint64, error)
 	PutMeta(ctx context.Context, dagID string, meta DAGMeta, expectedRev uint64) error
+	// CreateDAG creates a DAG's meta and all of its step records in one
+	// atomic commit: either every record becomes visible or none does. Every
+	// key must be absent (a deleted key counts as absent); if any exists it
+	// returns ErrStaleRevision and writes nothing. On success it returns the
+	// revision of each created step record, keyed by step ID, so the caller
+	// can CAS-update them without a read-back.
+	//
+	// ErrDAGTooLarge means the records exceed what one atomic commit can
+	// hold. ErrSubmitUncertain means the commit was sent but its outcome is
+	// unknown (the reply was lost): the records may or may not exist.
+	CreateDAG(ctx context.Context, c DAGCreate) (map[string]uint64, error)
 	// ListDAGs enumerates all stored DAG meta records. Used by the scheduler's
 	// sweep on leader acquisition to find stranded ready steps across all running DAGs.
 	ListDAGs(ctx context.Context) ([]DAGMeta, error)
@@ -64,6 +75,13 @@ type StateStore interface {
 	ListSignals(ctx context.Context, dagID string) ([]SignalRecord, error)
 	// DeleteSignal removes a record; missing keys are not errors.
 	DeleteSignal(ctx context.Context, dagID, name string) error
+}
+
+// DAGCreate is what StateStore.CreateDAG commits: a new DAG's meta and its
+// step records.
+type DAGCreate struct {
+	Meta  DAGMeta
+	Steps []StepRecord
 }
 
 // DAGChange is one item of a WatchDAG stream. Exactly one of Meta, Step,

@@ -34,8 +34,27 @@ type Workflow struct {
 	// message always remains available in the DLQ entry and the response stream.
 	MaxStepErrorBytes int
 
+	// MaxSubmitBatch is the most records one Submit may commit: the meta plus
+	// one per step, all in a single atomic batch. A larger DAG fails with
+	// ErrDAGTooLarge before anything is written. 0 ⇒ DefaultMaxSubmitBatch.
+	// Raising it only helps if the NATS server's max_batch_size (JetStream
+	// limits) is raised as well.
+	MaxSubmitBatch int
+
 	hooksMu     sync.RWMutex
 	submitHooks []SubmitHook
+}
+
+// DefaultMaxSubmitBatch is Workflow.MaxSubmitBatch's default: nats-server's
+// default max_batch_size for atomic batch publish, so a DAG of up to 999
+// steps commits in one Submit.
+const DefaultMaxSubmitBatch = 1000
+
+func (wf *Workflow) maxSubmitBatch() int {
+	if wf.MaxSubmitBatch > 0 {
+		return wf.MaxSubmitBatch
+	}
+	return DefaultMaxSubmitBatch
 }
 
 // SubmitHook adds submit options to every DAG submitted through a Workflow,

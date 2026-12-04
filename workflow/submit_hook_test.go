@@ -168,6 +168,7 @@ func TestSubmitHook_NoOptions_MetaUnchanged(t *testing.T) {
 		}
 		meta, _, _ := wf.Store.GetMeta(context.Background(), "fixed")
 		meta.CreatedAt = time.Time{}
+		meta.SubmitID = "" // a fresh uuid per *DAG
 		b, _ := json.Marshal(meta)
 		return b
 	}

@@ -46,6 +46,27 @@ var ErrInvalidScopeName = errors.New("workflow: invalid scope name")
 // ErrStaleRevision is returned by stores when a CAS operation finds a newer revision.
 var ErrStaleRevision = errors.New("workflow: stale revision")
 
+// ErrDAGTooLarge is returned (wrapped) by DAG.Submit, before anything is
+// written, when the DAG has more records (its meta plus one per step) than
+// one atomic commit can hold: Workflow.MaxSubmitBatch, or the NATS server's
+// max_batch_size if that is lower. Raise the server limit and
+// Workflow.MaxSubmitBatch together, or split the work into several DAGs.
+var ErrDAGTooLarge = errors.New("workflow: DAG too large for one atomic submit")
+
+// ErrSubmitUncertain is returned (wrapped) by DAG.Submit when the commit was
+// sent but its reply never arrived, so the DAG may or may not exist. Call
+// Submit again on the same *DAG: it either commits now or recognizes its own
+// earlier commit and returns nil. It never creates the DAG twice.
+var ErrSubmitUncertain = errors.New("workflow: submit outcome unknown")
+
+// ErrAtomicPublishDisabled is returned (wrapped) by NatsStore.CreateDAG when
+// the KV bucket's stream does not allow atomic batch publish. NewNatsStore
+// (and NewFromNATS) enables it; a process running an ebind release older
+// than this one turns it off again when it starts, because it rewrites the
+// bucket config. Upgrade every process that calls NewFromNATS or
+// NewNatsStore.
+var ErrAtomicPublishDisabled = errors.New("workflow: atomic publish disabled on the KV bucket")
+
 // errStepNotEnqueueable is an internal sentinel returned by persistStatus when
 // the step record in the store cannot transition to the requested status:
 // either it is already terminal (e.g. canceled by a concurrent Cancel call) or
