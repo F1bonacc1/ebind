@@ -66,6 +66,10 @@ type DAGMeta struct {
 	// at Submit. Used to query workflow history by topic (ListDAGsByLabels /
 	// `ebctl dag ls --label`). Fixed for the DAG's lifetime.
 	Labels []string `json:"labels,omitempty"`
+	// SubmitID identifies the *DAG whose Submit created this meta. A Submit
+	// retried after ErrSubmitUncertain finds its own ID here and knows its
+	// earlier commit landed. Empty for DAGs submitted before it existed.
+	SubmitID string `json:"submit_id,omitempty"`
 }
 
 // StepRecord is stored per-step (key: <dag_id>.step.<step_id>).

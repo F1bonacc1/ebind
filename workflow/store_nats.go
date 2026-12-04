@@ -42,15 +42,15 @@ type NatsStore struct {
 	timeout   time.Duration
 }
 
-// NewNatsStore creates (or opens) the KV bucket and returns a NatsStore.
+// NewNatsStore creates (or opens) the KV bucket and returns a NatsStore. It
+// sets the bucket's replica count to replicas and enables atomic batch
+// publish on its stream, which CreateDAG (and so Submit) needs: nats-server
+// 2.12 or later.
 func NewNatsStore(ctx context.Context, js jetstream.JetStream, replicas int) (*NatsStore, error) {
 	if replicas <= 0 {
 		replicas = 1
 	}
-	kv, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
-		Bucket:   kvBucketName,
-		Replicas: replicas,
-	})
+	kv, err := openOrCreateBucket(ctx, js, replicas)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: create/open KV: %w", err)
 	}
@@ -326,7 +326,8 @@ func (s *NatsStore) leaderLastMsg(ctx context.Context, subj string) ([]byte, boo
 // Stream.GetLastMsgForSubject cannot stand in: it switches to a direct get
 // whenever the stream allows them, and KV buckets always do. The sequence is
 // the KV revision. The bool is false for a delete/purge tombstone or a
-// subject with no message left.
+// subject with no message left; the sequence is the tombstone's for the
+// former and 0 for the latter.
 func (s *NatsStore) leaderMsg(ctx context.Context, subj string) ([]byte, uint64, bool, error) {
 	var resp struct {
 		Error   *jetstream.APIError `json:"error,omitempty"`
@@ -354,7 +355,7 @@ func (s *NatsStore) leaderMsg(ctx context.Context, subj string) ([]byte, uint64,
 			return nil, 0, false, err
 		}
 		if op := hdr.Get("KV-Operation"); op == "DEL" || op == "PURGE" {
-			return nil, 0, false, nil
+			return nil, resp.Message.Seq, false, nil
 		}
 	}
 	return resp.Message.Data, resp.Message.Seq, true, nil

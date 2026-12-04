@@ -56,9 +56,8 @@ type submitOptions struct {
 // roots. A paused DAG can be canceled, and signals delivered while it is
 // paused are durable and gate as usual after Resume.
 //
-// Crash semantics are those of any Submit: meta is written first, then the
-// steps; a crash in between leaves a paused DAG with a partial step set, and
-// Resume runs what exists.
+// The paused meta and the held steps are created in Submit's one atomic
+// commit, so a paused DAG is always complete.
 func StartPaused() SubmitOption {
 	return func(o *submitOptions) { o.startPaused = true }
 }
@@ -149,8 +148,10 @@ type DAG struct {
 	defaultPolicy *task.RetryPolicy
 	labels        []string   // immutable topic tags (WithLabels)
 	mu            sync.Mutex // guards dynamic AddStep post-Submit
-	submitted     bool
-	buildErr      error // first error recorded while building (Scope); returned by Submit
+	submitted     bool       // committed by a Submit
+	inFlight      bool       // a Submit is running
+	submitID      string     // DAGMeta.SubmitID, kept across Submit retries
+	buildErr      error      // first error recorded while building (Scope); returned by Submit
 }
 
 // New constructs an empty DAG. Build it with Step() then Submit().
@@ -414,9 +415,23 @@ func (d *DAG) detectCycles() error {
 	return nil
 }
 
-// Submit validates the DAG, persists meta + step records to the store, and
-// enqueues root steps (those with no deps). Idempotent: re-submitting the same
-// DAG ID returns ErrStaleRevision for the meta write.
+// Submit validates the DAG, creates its meta and every step record in one
+// atomic commit (StateStore.CreateDAG), and enqueues the root steps (those
+// with no deps). Submitting a DAG ID that already exists returns
+// ErrStaleRevision.
+//
+// Submit is all or nothing: nil means the whole DAG is committed, and an
+// error means none of it is, with one exception. ErrSubmitUncertain means the
+// commit was sent but its reply was lost; call Submit again on the same *DAG,
+// which either commits or recognizes its earlier commit and returns nil.
+// After any error the same *DAG can be submitted again, so a request-scoped
+// ctx is safe: once the commit is sent Submit no longer depends on ctx, and
+// the roots are dispatched on a detached context. A root that cannot be
+// dispatched is left pending for the scheduler and the sweep; Submit still
+// returns nil, because the DAG exists.
+//
+// A DAG with more steps than Workflow.MaxSubmitBatch allows (999 by
+// default) fails with ErrDAGTooLarge before anything is written.
 //
 // Run-time decisions are passed as SubmitOptions — e.g.
 // WithActiveBreakpoints arms step breakpoints for this execution, and
@@ -434,7 +449,7 @@ func (d *DAG) detectCycles() error {
 func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) error {
 	// 1. Structural validation under the lock.
 	d.mu.Lock()
-	if d.submitted {
+	if d.submitted || d.inFlight {
 		d.mu.Unlock()
 		return fmt.Errorf("workflow: DAG %s already submitted", d.id)
 	}
@@ -445,6 +460,11 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 	if len(d.steps) == 0 {
 		d.mu.Unlock()
 		return fmt.Errorf("workflow: DAG has no steps")
+	}
+	if limit := wf.maxSubmitBatch(); len(d.steps)+1 > limit {
+		d.mu.Unlock()
+		return fmt.Errorf("%w: %d steps plus the meta exceed the limit of %d records (Workflow.MaxSubmitBatch)",
+			ErrDAGTooLarge, len(d.steps), limit)
 	}
 	for _, s := range d.steps {
 		if err := validateStepID(s.id); err != nil {
@@ -503,27 +523,29 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		return err
 	}
 
-	// 4. Claim the DAG. Re-check: a concurrent Submit of the same *DAG may
-	// have claimed it while the hooks ran.
+	// 4. Claim the *DAG for this call. Re-check: a concurrent Submit of the
+	// same *DAG may have claimed it while the hooks ran. A call that fails
+	// before its commit releases the claim, so the DAG can be submitted again.
 	d.mu.Lock()
-	if d.submitted {
+	if d.submitted || d.inFlight {
 		d.mu.Unlock()
 		return fmt.Errorf("workflow: DAG %s already submitted", d.id)
 	}
-	d.submitted = true
-	d.mu.Unlock()
-
-	// Validate signatures + resolve fn names.
-	stepNames := make(map[string]string, len(d.steps))
-	for _, s := range d.steps {
-		desc, err := task.Describe(s.fn)
-		if err != nil {
-			return fmt.Errorf("workflow: step %q: %w", s.id, err)
-		}
-		stepNames[s.id] = desc.Name
+	d.inFlight = true
+	if d.submitID == "" {
+		d.submitID = uuid.NewString()
 	}
+	submitID := d.submitID
+	d.mu.Unlock()
+	committed := false
+	defer func() {
+		d.mu.Lock()
+		d.inFlight = false
+		d.submitted = committed
+		d.mu.Unlock()
+	}()
 
-	// Persist meta.
+	// 5. Build every record. Pure: nothing is written yet.
 	meta := DAGMeta{
 		ID:            d.id,
 		Status:        DAGStatusRunning,
@@ -531,20 +553,19 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		DefaultPolicy: d.defaultPolicy,
 		ArmedMatchers: armed,
 		Labels:        labels,
+		SubmitID:      submitID,
 	}
 	if so.startPaused {
 		meta.Status = DAGStatusPaused
 		meta.PausedAt = now
 	}
-	if err := wf.Store.PutMeta(ctx, d.id, meta, 0); err != nil {
-		return fmt.Errorf("workflow: put meta: %w", err)
-	}
-
-	// Persist step records. createdRev keeps the revision each create returned
-	// so roots can be CAS-advanced below without a stale-prone read-back.
 	recs := make(map[string]StepRecord, len(d.steps))
-	createdRev := make(map[string]uint64, len(d.steps))
+	ordered := make([]StepRecord, 0, len(d.steps))
 	for _, s := range d.steps {
+		desc, err := task.Describe(s.fn)
+		if err != nil {
+			return fmt.Errorf("workflow: step %q: %w", s.id, err)
+		}
 		argsJSON, err := marshalArgs(s.args)
 		if err != nil {
 			return fmt.Errorf("workflow: step %q: %w", s.id, err)
@@ -557,7 +578,7 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		rec := StepRecord{
 			DAGID:        d.id,
 			StepID:       s.id,
-			FnName:       stepNames[s.id],
+			FnName:       desc.Name,
 			ArgsJSON:     argsJSON,
 			Deps:         s.requiredDeps(),
 			OptionalDeps: s.optionalDeps(),
@@ -568,7 +589,7 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 			WaitSignals:  s.waitSignalNames(),
 			Policy:       s.policy,
 			Placement:    placement,
-			AddedAt:      time.Now().UTC(),
+			AddedAt:      now,
 		}
 		if so.startPaused {
 			// Held at create: there is never an unheld pending root for a
@@ -576,13 +597,32 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 			rec.Held = true
 			rec.HeldAt = now
 		}
-		rev, err := wf.Store.PutStep(ctx, d.id, s.id, rec, 0)
-		if err != nil {
-			return fmt.Errorf("workflow: put step %q: %w", s.id, err)
-		}
 		recs[s.id] = rec
-		createdRev[s.id] = rev
+		ordered = append(ordered, rec)
 	}
+
+	// 6. Commit: the meta and every step record in one atomic create, so
+	// no scheduler, sweep or reader ever sees part of the DAG.
+	revs, err := wf.Store.CreateDAG(ctx, DAGCreate{Meta: meta, Steps: ordered})
+	if errors.Is(err, ErrStaleRevision) {
+		// The DAG ID is taken. If the holder is this *DAG's own earlier
+		// commit (its reply was lost: ErrSubmitUncertain), it succeeded.
+		if latest, _, gerr := wf.Store.GetMetaLatest(ctx, d.id); gerr == nil && latest.SubmitID == submitID {
+			committed = true
+			if latest.Status == DAGStatusRunning {
+				// Step revisions are unknown here: the scheduler dispatches
+				// the roots (the sweep, if this event is lost).
+				pctx, cancel := postCommitContext(ctx)
+				defer cancel()
+				_ = publishResumeEvent(pctx, wf, d.id)
+			}
+			return nil
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("workflow: create DAG %s: %w", d.id, err)
+	}
+	committed = true
 
 	if so.startPaused {
 		// Nothing to enqueue: every step is held. Resume publishes
@@ -591,118 +631,158 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		return nil
 	}
 
-	// Enqueue roots — steps with no required AND no optional deps. Dependent
-	// steps are enqueued by the scheduler on completion events.
-	//
-	// Before enqueueing, transition each root to Running + StartedAt so that
-	// every step in the system has a consistent lifecycle. Dependent steps
-	// receive the same transition via Scheduler.enqueueReady/persistStatus.
-	//
-	// We CAS straight from the create revision captured above — no read-back.
-	// A GetStep here is a NATS KV direct get, which a lagging replica can answer
-	// with a stale "step not found" in the window right after the create commits
-	// at quorum (notably just after a killed node restarts and rejoins the
-	// direct-get pool), spuriously failing the Submit. Marking the root Running
-	// from the known create revision sidesteps that read entirely.
-	//
-	// Only on a real CAS conflict — a scheduler sweep can list this DAG between
-	// the persist above and the CAS here and claim a ready root first, the
-	// documented one-wins-other-retries model — do we re-read to reassess, by
-	// which point the key provably exists.
-	//
-	// Roots that wait on signals need a signals snapshot: with WithDAGID a
-	// signal can have been delivered before this Submit (buffered), in which
-	// case the root must be enqueued now rather than strand until the sweep.
-	// A signal landing after this snapshot is covered by Signal's
-	// always-published EventSignal — the step records above are already
-	// persisted, so the scheduler's re-eval sees the gated root.
-	//
-	// Meta is re-read from the stream leader now that the steps exist: a
-	// runtime ArmBreakpoints that committed after the meta write above is
-	// either in this read, or its fence pass listed these steps and fenced
-	// the roots (the CAS below then fails and re-reads). See ArmBreakpoints.
-	if latest, _, err := wf.Store.GetMetaLatest(ctx, d.id); err == nil {
-		meta = latest
-	} else {
-		return fmt.Errorf("workflow: read meta: %w", err)
+	// 7. Dispatch the roots. The DAG is committed, so Submit returns nil
+	// whatever happens here: this work runs on a context detached from the
+	// caller's, and a root it fails to dispatch stays pending for the
+	// scheduler (woken by EventResumed) or the periodic sweep.
+	pctx, cancel := postCommitContext(ctx)
+	defer cancel()
+	if !d.dispatchRoots(pctx, wf, recs, revs) {
+		_ = publishResumeEvent(pctx, wf, d.id)
+	}
+	return nil
+}
+
+// postCommitTimeout bounds Submit's work after the commit (root dispatch).
+const postCommitTimeout = 30 * time.Second
+
+// postCommitContext detaches from the caller's context: once the DAG is
+// committed, a canceled request must not cut root dispatch in half.
+func postCommitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+}
+
+// dispatchRoots enqueues the roots of a just-committed DAG: steps with no
+// required AND no optional deps. Dependent steps are enqueued by the
+// scheduler on completion events. It reports false if any root could not be
+// dispatched and was left pending for the scheduler.
+//
+// Before enqueueing, each root transitions to Running + StartedAt so that
+// every step in the system has a consistent lifecycle. Dependent steps
+// receive the same transition via Scheduler.enqueueReady/persistStatus.
+//
+// We CAS straight from the create revision CreateDAG returned — no
+// read-back. A GetStep here is a NATS KV direct get, which a lagging replica
+// can answer with a stale "step not found" in the window right after the
+// create commits at quorum (notably just after a killed node restarts and
+// rejoins the direct-get pool). Marking the root Running from the known
+// create revision sidesteps that read entirely.
+//
+// Only on a real CAS conflict — a scheduler sweep can list this DAG between
+// the commit and the CAS here and claim a ready root first, the documented
+// one-wins-other-retries model — do we re-read to reassess, by which point
+// the key provably exists.
+//
+// Roots that wait on signals need a signals snapshot: with WithDAGID a
+// signal can have been delivered before this Submit (buffered), in which
+// case the root must be enqueued now rather than strand until the sweep. A
+// signal landing after this snapshot is covered by Signal's always-published
+// EventSignal — the step records are already committed, so the scheduler's
+// re-eval sees the gated root.
+//
+// Meta is re-read from the stream leader now that the steps exist: a
+// runtime ArmBreakpoints that committed after the create is either in this
+// read, or its fence pass listed these steps and fenced the roots (the CAS
+// below then fails and re-reads). See ArmBreakpoints.
+func (d *DAG) dispatchRoots(ctx context.Context, wf *Workflow, recs map[string]StepRecord, revs map[string]uint64) bool {
+	meta, _, err := wf.Store.GetMetaLatest(ctx, d.id)
+	if err != nil {
+		return false
 	}
 	if meta.Status != DAGStatusRunning {
-		// Paused or canceled between the meta write and here: its owner
-		// (Resume, the sweep) dispatches the roots.
-		return nil
+		// Paused or canceled right after the commit: its owner (Resume,
+		// the sweep) dispatches the roots.
+		return true
 	}
 	var sigSnap map[string]SignalRecord
 	for _, s := range d.steps {
 		if len(s.allDeps()) == 0 && len(s.waitSignalNames()) > 0 {
 			sigs, err := wf.Store.ListSignals(ctx, d.id)
 			if err != nil {
-				return fmt.Errorf("workflow: list signals: %w", err)
+				return false
 			}
 			sigSnap = signalMap(sigs)
 			break
 		}
 	}
+	ok := true
 	for _, s := range d.steps {
 		if len(s.allDeps()) != 0 {
 			continue
 		}
-		cur, rev := recs[s.id], createdRev[s.id]
-		for attempt := 0; ; attempt++ {
-			if cur.Status != StatusPending || cur.Held {
-				// A concurrent writer (scheduler sweep, Cancel, Pause) already
-				// owns this root's lifecycle; it has enqueued the step or made
-				// it ineligible. Either way Submit must not enqueue it again.
-				recs[s.id] = cur
-				break
-			}
-			if (&DAGState{Meta: meta}).beforeBPBlocks(cur) {
-				// Root blocked at an armed before-breakpoint: leave it pending.
-				// Write the advisory blocked mark here since no scheduler event
-				// fires for a never-enqueued root (best-effort — the mark is
-				// never load-bearing, only the computed gate is). The CAS winner
-				// also announces the informational bp_hit for live watchers.
-				cur.BPBefore = BPStateBlocked
-				cur.BPBlockedAt = time.Now().UTC()
-				_, err := wf.Store.PutStep(ctx, d.id, s.id, cur, rev)
-				if err == nil {
-					_ = publishEvent(ctx, wf.Bus, Event{Kind: EventBPHit, DAGID: d.id,
-						StepID: s.id, BPPosition: BPPositionBefore, BPLabels: cur.BreakBefore})
-				}
-				recs[s.id] = cur
-				break
-			}
-			if (&DAGState{Meta: meta, Signals: sigSnap}).signalBlocks(cur) {
-				// Root gated on an undelivered signal: leave it Pending. No
-				// advisory mark and no event — waiting state is fully
-				// computable from WaitSignals × signal records, and the
-				// wake-up comes from Signal's always-published EventSignal
-				// (or the leader sweep).
-				recs[s.id] = cur
-				break
-			}
-			next := cur
-			next.Status = StatusRunning
-			next.StartedAt = time.Now().UTC()
-			_, err := wf.Store.PutStep(ctx, d.id, s.id, next, rev)
-			if err == nil {
-				recs[s.id] = next
-				if err := enqueueStep(ctx, wf.Enq, next, recs, nil, nil, sigSnap); err != nil {
-					return fmt.Errorf("workflow: enqueue root %q: %w", s.id, err)
-				}
-				break
-			}
-			if !errors.Is(err, ErrStaleRevision) || attempt >= 4 {
-				return fmt.Errorf("workflow: mark root running %q: %w", s.id, err)
-			}
-			// Lost the race: another writer advanced this root. Re-read fresh
-			// state + revision and reassess on the next iteration.
-			cur, rev, err = wf.Store.GetStep(ctx, d.id, s.id)
-			if err != nil {
-				return fmt.Errorf("workflow: get root %q: %w", s.id, err)
-			}
+		if !d.dispatchRoot(ctx, wf, meta, s.id, recs, revs[s.id], sigSnap) {
+			ok = false
 		}
 	}
-	return nil
+	return ok
+}
+
+// dispatchRoot marks one root running and enqueues it, or leaves it pending
+// when a gate holds it. It reports false if the root was left pending
+// because a write or the enqueue failed.
+func (d *DAG) dispatchRoot(ctx context.Context, wf *Workflow, meta DAGMeta, id string, recs map[string]StepRecord, rev uint64, sigSnap map[string]SignalRecord) bool {
+	cur := recs[id]
+	for attempt := 0; ; attempt++ {
+		if cur.Status != StatusPending || cur.Held {
+			// A concurrent writer (scheduler sweep, Cancel, Pause) already
+			// owns this root's lifecycle; it has enqueued the step or made
+			// it ineligible. Either way Submit must not enqueue it again.
+			recs[id] = cur
+			return true
+		}
+		if (&DAGState{Meta: meta}).beforeBPBlocks(cur) {
+			// Root blocked at an armed before-breakpoint: leave it pending.
+			// Write the advisory blocked mark here since no scheduler event
+			// fires for a never-enqueued root (best-effort — the mark is
+			// never load-bearing, only the computed gate is). The CAS winner
+			// also announces the informational bp_hit for live watchers.
+			cur.BPBefore = BPStateBlocked
+			cur.BPBlockedAt = time.Now().UTC()
+			_, err := wf.Store.PutStep(ctx, d.id, id, cur, rev)
+			if err == nil {
+				_ = publishEvent(ctx, wf.Bus, Event{Kind: EventBPHit, DAGID: d.id,
+					StepID: id, BPPosition: BPPositionBefore, BPLabels: cur.BreakBefore})
+			}
+			recs[id] = cur
+			return true
+		}
+		if (&DAGState{Meta: meta, Signals: sigSnap}).signalBlocks(cur) {
+			// Root gated on an undelivered signal: leave it Pending. No
+			// advisory mark and no event — waiting state is fully
+			// computable from WaitSignals × signal records, and the
+			// wake-up comes from Signal's always-published EventSignal
+			// (or the leader sweep).
+			recs[id] = cur
+			return true
+		}
+		next := cur
+		next.Status = StatusRunning
+		next.StartedAt = time.Now().UTC()
+		runRev, err := wf.Store.PutStep(ctx, d.id, id, next, rev)
+		if err == nil {
+			recs[id] = next
+			if err := enqueueStep(ctx, wf.Enq, next, recs, nil, nil, sigSnap); err != nil {
+				// Running but never enqueued: nothing would ever dispatch
+				// it (the scheduler and the sweep only dispatch pending
+				// steps). Put it back to pending; if that CAS loses, a
+				// concurrent writer (Cancel, Pause) owns the step now.
+				if _, rerr := wf.Store.PutStep(ctx, d.id, id, cur, runRev); rerr == nil {
+					recs[id] = cur
+				}
+				return false
+			}
+			return true
+		}
+		if !errors.Is(err, ErrStaleRevision) || attempt >= 4 {
+			return false
+		}
+		// Lost the race: another writer advanced this root. Re-read fresh
+		// state + revision and reassess on the next iteration.
+		cur, rev, err = wf.Store.GetStep(ctx, d.id, id)
+		if err != nil {
+			return false
+		}
+	}
 }
 
 // enqueueStep resolves Ref args against provided results + statuses (nil for

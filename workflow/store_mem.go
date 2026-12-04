@@ -184,6 +184,39 @@ func (s *MemStore) PutMeta(_ context.Context, dagID string, meta DAGMeta, expect
 	return nil
 }
 
+// CreateDAG implements StateStore: every key is checked, then every record
+// is written, all under the store lock, so readers see all or nothing.
+func (s *MemStore) CreateDAG(_ context.Context, c DAGCreate) (map[string]uint64, error) {
+	dagID := c.Meta.ID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.metas[dagID]; exists {
+		return nil, ErrStaleRevision
+	}
+	bucket := s.steps[dagID]
+	seen := make(map[string]bool, len(c.Steps))
+	for _, rec := range c.Steps {
+		if _, exists := bucket[rec.StepID]; exists || seen[rec.StepID] {
+			return nil, ErrStaleRevision
+		}
+		seen[rec.StepID] = true
+	}
+	if bucket == nil {
+		bucket = map[string]memEntry{}
+		s.steps[dagID] = bucket
+	}
+	meta := c.Meta
+	s.metas[dagID] = memMetaEntry{meta: meta, rev: 1}
+	s.notifyLocked(dagID, DAGChange{Meta: &meta})
+	revs := make(map[string]uint64, len(c.Steps))
+	for _, rec := range c.Steps {
+		bucket[rec.StepID] = memEntry{rec: rec, rev: 1}
+		revs[rec.StepID] = 1
+		s.notifyLocked(dagID, DAGChange{Step: &rec})
+	}
+	return revs, nil
+}
+
 func (s *MemStore) DeleteMeta(_ context.Context, dagID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
