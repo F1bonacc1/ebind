@@ -33,6 +33,7 @@ See `task/registry.go::Register` and `task/registry.go::Describe`.
 - `<dag_id>.step.<step_id>` — StepRecord (fn name, unresolved Refs in args, deps, status, retry policy, and on failure `error_kind` + `error_message`)
 - `<dag_id>.result.<step_id>` — raw result bytes
 - `<dag_id>.signal.<base64url(name)>` — SignalRecord (raw name + payload + delivered_at); name is base64url-encoded ONLY in the key (arbitrary user text vs. KV charset + scan-collision safety) — never decode the key, the record carries the name
+- `_ebind.exclusive.=<base64url(key)>` — ExclusiveKeyRecord (raw key + the DAG that claimed it last + claimed_at); not per-DAG, see "Exclusive keys" below
 
 **JetStream streams:**
 - `EBIND_TASKS` (WorkQueuePolicy) — task envelopes consumed by workers.
@@ -110,6 +111,7 @@ workflow/
   wait_breakpoint.go     WaitForBreakpoint: fold a WatchDAG stream, return the first matching stop
   matcher.go             BPMatcher (position × step|fn|label pattern, path.Match globs) + Key/Validate/Matches (pure); gate use in state.go bpArmed
   signal.go              external signals: Signal (deliver), ComputeSignals/ListSignalInfo (observability)
+  exclusive.go           ExclusiveKey SubmitOption, claimExclusiveKeys (Submit's leader-read claim), LatestForKey, releaseExclusiveKeys (DeleteDAG)
   hook.go                workflow.StepHook (implements worker.StepHook); done = status+result in one commit; persists error_kind+message on failure
   context.go             FromContext — dynamic step addition
   await.go               Await[T] via KV WatchResult + DAGInfo
@@ -148,9 +150,11 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/scope_test.go` (scope prefixing/nesting, scope option order, scope-name and step-ID validation, nothing persisted on rejection)
   - `workflow/submit_atomic_test.go` (create failure, lost commit reply + retry, ctx canceled before/after commit, root enqueue failure, size limit)
   - `workflow/step_result_test.go` (a done step always has its result: failed result write leaves the step not done, duplicate success keeps the first result, replay repairs a missing result, stale commit retries)
+  - `workflow/exclusive_test.go` (held while running/pausing/paused/StartPaused, takeover after done/failed/canceled or a missing holder, DeleteDAG frees, LatestForKey, several keys, submit hook, uncertain-commit retry, 50-way race)
   - `workflow/terminal_guard_test.go` (late/contradictory completion reports leave terminal steps and final DAGs unchanged; finalize from stored steps; sweep finalizes a lost last completion; event Nak/Ack settlement)
 - **Integration** — real in-process NATS via `embed.StartNode`:
-  - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete)
+  - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete; exclusive key claims: stale claim writes nothing, takeover, CAS delete, no revision reuse after delete, takeover over a pinned ID's tombstones, key records never listed as DAGs)
+  - `workflow/exclusive_nats_test.go` (Submit races on one key through NatsStore: first claim and takeover; delete + pinned resubmit)
   - `workflow/store_noresponders_test.go` (CreateDAG and CompleteStep retry `no responders` while the KV stream has no subjects, give up after `noRespondersRetryFor`, never retry an uncertain commit)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
   - `workflow/store_complete_test.go` (CompleteStep contract on Mem + Nats: commits both, stale writes neither, never creates, empty result, wakes WatchResult)
@@ -163,6 +167,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `e2e/cluster_e2e_test.go`
   - `e2e/bucket_startup_race_e2e_test.go` (9 processes create the bucket at once on a fresh cluster, 5 rounds: converges to R=3 + atomic publish)
   - `e2e/atomic_submit_e2e_test.go` (900-step Submits across a KV stream-leader kill: every DAG complete or absent)
+  - `e2e/exclusive_key_e2e_test.go` (a paused holder keeps its key while contenders hammer it through a leader kill; takeover race with the old leader down: one winner, no loser DAG)
   - `e2e/lease_e2e_test.go` (heartbeat lease across a kill of the worker's node and of its consumer leader; dead-worker takeover)
 
 Run patterns:
@@ -406,13 +411,13 @@ change. Invariants:
 `DAG.Submit` validates structure (build errors, step IDs, cycles, per-step options) under `d.mu`, releases it, runs the `SubmitHook`s (they may do I/O; their options go after the caller's), validates the merged options, and only then re-takes the lock and sets `submitted` (re-checking it: two concurrent Submits of one `*DAG`, one wins). A hook or option error therefore persists nothing and leaves the DAG resubmittable. Hooks get a copy of the provisional meta (ID, Labels, DefaultPolicy, CreatedAt). Dynamic steps never pass through Submit; matchers armed by a hook still gate them.
 
 ### Submit is one atomic commit
-`DAG.Submit` builds every record first, then commits the meta and all step
-records with one `StateStore.CreateDAG` call: on NatsStore a JetStream atomic
+`DAG.Submit` builds every record first, then commits the meta, all step
+records and its exclusive key claims with one `StateStore.CreateDAG` call: on NatsStore a JetStream atomic
 batch (`store_nats_batch.go`), each message create-only via
 `Nats-Expected-Last-Subject-Sequence`. So no scheduler, sweep or reader ever
 sees part of a DAG. Invariants:
 - **Never add a pre-commit write outside the batch.** Anything a new feature
-  must persist with the DAG (e.g. an exclusive-key claim, #47) goes into
+  must persist with the DAG (as the exclusive-key claims of #47 do) goes into
   `DAGCreate` and the same batch.
 - **Create-only vs. tombstones.** A deleted key keeps its delete marker as last
   message, which expected sequence 0 rejects; on `wrong last sequence`
@@ -455,6 +460,37 @@ sees part of a DAG. Invariants:
   drift after a nats.go upgrade). Releases before this one reset the flag on
   start: CreateDAG retries `atomic publish is disabled` briefly, then returns
   `ErrAtomicPublishDisabled`.
+
+### Exclusive keys: claimed in the Submit batch, freed lazily
+`Submit(..., ExclusiveKey(k))` (#47) adds one message per key to the
+`CreateDAG` batch: the key record, expected at the revision Submit read. So a
+DAG and its claims commit together or not at all, and no grace period or
+release-on-failure exists or is needed. Invariants:
+- **Both reads go to the leader.** `GetExclusiveKey` is a leader read, and so
+  is the holder's meta (`GetMetaLatest`). A direct get could show a running
+  holder as missing (take a held key) or the key at an old revision.
+- **Held = holder meta not terminal** (running, pausing, paused). A terminal
+  or missing holder means free; the key is taken over by CAS at its revision.
+  Nothing writes the key when a DAG ends: freeing is computed, like the gates.
+- **Revisions are never reused** (stream sequences on NATS; a store-wide
+  counter in MemStore). A claim read before a `DeleteExclusiveKey` must fail
+  against a claim made after it (ABA). Never reset a key revision to 1.
+- **`expectTombstones` resolves only create-only messages** (`expect == 0`,
+  not `anyRev`). A takeover message expected at a live revision is left
+  alone: a mismatch there is a real conflict, never a tombstone.
+- **A stale commit retries the claim only when the DAG ID is free**
+  (`GetMetaLatest` → not found), up to `maxClaimAttempts`; a meta with our
+  `SubmitID` is our own earlier commit (uncertain reply); any other meta is
+  "DAG ID taken" (`ErrStaleRevision`). A key pointing to the submitting DAG's
+  own ID is claimed without a status check so that recovery works.
+- **The key's KV key must never look like a DAG key**: `_ebind.exclusive.=`
+  plus base64url. The `=` keeps the last token from ever being `meta` (which
+  `ListDAGs` would list as a DAG, `ExclusiveKey_NotListedAsDAG`).
+- **`DeleteDAG` reads the meta's `ExclusiveKeys` first and releases the keys
+  last** (after the meta, CAS, only keys still pointing to it). A crash in
+  between leaves a key pointing to a missing DAG, which is free.
+- Keys count toward `MaxSubmitBatch` (checked after hooks, since a hook may
+  add keys).
 
 ### Operator tools open, never create-or-update
 `NewFromNATS`/`NewNatsStore`/`NewNatsBus` use `CreateOrUpdate*`, which rewrites the whole bucket/stream config (replicas included) to whatever the caller passes. Only the deployment that owns the infrastructure (workers) may call them. `ebctl` and any other tool that attaches to a running deployment must use `OpenFromNATS` (`OpenNatsStore`/`OpenNatsBus`), which opens existing resources and errors if they are missing. Before v0.9 ebctl defaulted `--replicas 1` through the create path and silently scaled R=3 deployments to R=1. Regression test: `cmd/ebctl/open_only_test.go`.

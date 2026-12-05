@@ -70,6 +70,10 @@ type DAGMeta struct {
 	// retried after ErrSubmitUncertain finds its own ID here and knows its
 	// earlier commit landed. Empty for DAGs submitted before it existed.
 	SubmitID string `json:"submit_id,omitempty"`
+	// ExclusiveKeys are the exclusive keys this DAG claimed at Submit
+	// (ExclusiveKey). Fixed for the DAG's lifetime; DeleteDAG reads them to
+	// remove the key records that still point to the DAG.
+	ExclusiveKeys []string `json:"exclusive_keys,omitempty"`
 }
 
 // StepRecord is stored per-step (key: <dag_id>.step.<step_id>).

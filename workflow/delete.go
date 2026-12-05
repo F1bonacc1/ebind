@@ -7,7 +7,8 @@ import (
 )
 
 // DeleteDAG removes all KV records for a DAG: each step, each result, each
-// delivered signal, and the meta. Safe to call against a non-existent DAG
+// delivered signal, the meta, and the record of each exclusive key that
+// still points to the DAG (which frees the key). Safe to call against a non-existent DAG
 // (returns ErrDAGNotFound if meta is missing — but only after step/result
 // cleanup has been attempted).
 //
@@ -17,6 +18,15 @@ import (
 // Callers that want to prevent accidental deletion of in-flight work should inspect
 // DAGMeta.Status first and refuse unless it's terminal.
 func DeleteDAG(ctx context.Context, wf *Workflow, dagID string) error {
+	// The exclusive keys are on the meta, which goes last: read them first.
+	var keys []string
+	meta, _, err := wf.Store.GetMetaLatest(ctx, dagID)
+	switch {
+	case err == nil:
+		keys = meta.ExclusiveKeys
+	case !errors.Is(err, ErrDAGNotFound):
+		return fmt.Errorf("workflow: read meta: %w", err)
+	}
 	steps, err := wf.Store.ListSteps(ctx, dagID)
 	if err != nil {
 		return fmt.Errorf("workflow: list steps: %w", err)
@@ -44,5 +54,7 @@ func DeleteDAG(ctx context.Context, wf *Workflow, dagID string) error {
 		}
 		return fmt.Errorf("workflow: delete meta: %w", err)
 	}
-	return nil
+	// After the meta: a crash before this leaves keys pointing to a DAG
+	// with no meta, which Submit treats as free.
+	return releaseExclusiveKeys(ctx, wf.Store, dagID, keys)
 }

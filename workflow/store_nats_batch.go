@@ -71,8 +71,9 @@ type batchAck struct {
 }
 
 // CreateDAG implements StateStore with one atomic batch: the meta, then every
-// step record, each create-only. Step revisions are derived from the commit
-// ack: a batch is stored as consecutive sequences ending at the ack's seq.
+// step record, each create-only, then each exclusive key claim, expected at
+// its claim's revision. Step revisions are derived from the commit ack: a
+// batch is stored as consecutive sequences ending at the ack's seq.
 func (s *NatsStore) CreateDAG(ctx context.Context, c DAGCreate) (map[string]uint64, error) {
 	dagID := c.Meta.ID
 	msgs := make([]batchMsg, 0, 1+len(c.Steps))
@@ -87,6 +88,13 @@ func (s *NatsStore) CreateDAG(ctx context.Context, c DAGCreate) (map[string]uint
 			return nil, err
 		}
 		msgs = append(msgs, batchMsg{key: stepKey(dagID, rec.StepID), data: data})
+	}
+	for _, c := range c.Claims {
+		data, err := json.Marshal(c.Record)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, batchMsg{key: exclusiveKey(c.Record.Key), data: data, expect: c.ExpectedRev})
 	}
 
 	resolved := false
@@ -170,12 +178,17 @@ func retryNoResponders(err error) bool {
 	return errors.Is(err, nats.ErrNoResponders) && !errors.Is(err, ErrSubmitUncertain)
 }
 
-// expectTombstones reads each key's last message from the stream leader. It
-// reports true if any key holds a live record; otherwise it sets each
-// message's expected sequence to its key's tombstone (0 when the key has no
-// message).
+// expectTombstones reads the last message of each create-only key (expected
+// sequence 0) from the stream leader. It reports true if any of them holds a
+// live record; otherwise it sets each one's expected sequence to its key's
+// tombstone (0 when the key has no message). Messages expected at a
+// revision (an exclusive key takeover) or at any revision are left as they
+// are: a mismatch there is a real conflict.
 func (s *NatsStore) expectTombstones(ctx context.Context, msgs []batchMsg) (bool, error) {
 	for i := range msgs {
+		if msgs[i].anyRev || msgs[i].expect != 0 {
+			continue
+		}
 		_, seq, live, err := s.leaderMsg(ctx, kvSubjectPrefix+msgs[i].key)
 		if err != nil {
 			return false, err

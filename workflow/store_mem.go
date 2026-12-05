@@ -16,6 +16,13 @@ type MemStore struct {
 	watches  map[string][]chan []byte           // "dagID/stepID" → waiters
 	signals  map[string]map[string]SignalRecord // dagID → signal name → record
 	dagWatch map[string][]*memDAGWatcher        // dagID → WatchDAG subscribers
+	excl     map[string]memExclEntry            // exclusive key → record
+	exclSeq  uint64                             // last exclusive key revision: never reused, like a stream sequence
+}
+
+type memExclEntry struct {
+	rec ExclusiveKeyRecord
+	rev uint64
 }
 
 // memDAGWatchBuffer is how many live changes a WatchDAG subscriber may lag
@@ -46,6 +53,7 @@ func NewMemStore() *MemStore {
 		watches:  map[string][]chan []byte{},
 		signals:  map[string]map[string]SignalRecord{},
 		dagWatch: map[string][]*memDAGWatcher{},
+		excl:     map[string]memExclEntry{},
 	}
 }
 
@@ -230,6 +238,11 @@ func (s *MemStore) CreateDAG(_ context.Context, c DAGCreate) (map[string]uint64,
 		}
 		seen[rec.StepID] = true
 	}
+	for _, c := range c.Claims {
+		if s.excl[c.Record.Key].rev != c.ExpectedRev {
+			return nil, ErrStaleRevision
+		}
+	}
 	if bucket == nil {
 		bucket = map[string]memEntry{}
 		s.steps[dagID] = bucket
@@ -243,7 +256,35 @@ func (s *MemStore) CreateDAG(_ context.Context, c DAGCreate) (map[string]uint64,
 		revs[rec.StepID] = 1
 		s.notifyLocked(dagID, DAGChange{Step: &rec})
 	}
+	for _, c := range c.Claims {
+		s.exclSeq++
+		s.excl[c.Record.Key] = memExclEntry{rec: c.Record, rev: s.exclSeq}
+	}
 	return revs, nil
+}
+
+func (s *MemStore) GetExclusiveKey(_ context.Context, key string) (ExclusiveKeyRecord, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.excl[key]
+	if !ok {
+		return ExclusiveKeyRecord{}, 0, ErrExclusiveKeyNotFound
+	}
+	return e.rec, e.rev, nil
+}
+
+func (s *MemStore) DeleteExclusiveKey(_ context.Context, key string, expectedRev uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.excl[key]
+	if !ok {
+		return nil
+	}
+	if e.rev != expectedRev {
+		return ErrStaleRevision
+	}
+	delete(s.excl, key)
+	return nil
 }
 
 func (s *MemStore) DeleteMeta(_ context.Context, dagID string) error {

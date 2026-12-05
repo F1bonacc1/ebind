@@ -42,6 +42,7 @@ go run ./examples/07-workflow-fanout
 | 19 | [`19-workflow-submit-hook`](./19-workflow-submit-hook) | `wf.UseSubmitHook`: one hook starts DAGs labeled `debug` paused with `BeforeFn("main.Charge")` armed, while call sites pass no options; a hook error stores nothing and the DAG can be resubmitted |
 | 20 | [`20-workflow-runtime-breakpoints`](./20-workflow-runtime-breakpoints) | `ArmBreakpoints` on a DAG that is already running: the `ArmReport` shows the running step missed, dynamic steps added later still stop; `DisarmBreakpoints` lets them run, and disarm then re-arm still stops a step that had not arrived |
 | 21 | [`21-workflow-fragments`](./21-workflow-fragments) | Reusable fragments: a nested sub-graph written once as a `func(workflow.Builder, ...)` and instantiated twice with `d.Scope(...)`; its structure checked without NATS (MemStore + no-op enqueuer); a scope-wide `BreakBefore` label stops every step of one instance while the other runs |
+| 22 | [`22-workflow-exclusive-key`](./22-workflow-exclusive-key) | `ExclusiveKey("upgrade/eu-1")`: a second upgrade of the same cluster is refused with `ErrExclusiveKeyHeld` naming the run in progress, another cluster's key is independent, `LatestForKey` finds the run in one read, and the refused DAG goes through once the first is done |
 
 ## Reading order
 
@@ -50,7 +51,7 @@ If you're new to ebind, walk the examples in order — each adds one concept on 
 1. **01 → 03**: basic task queue mechanics
 2. **04**: HA deployment topology
 3. **05**: extending the worker pipeline
-4. **06 → 21**: workflow layer, from simple linear to dynamic placement, cancellation, pause/resume, step breakpoints, querying history by label, human-in-the-loop signals, breakpoint matchers chosen at submit, submit hooks that choose them for every DAG, arming them on a DAG that is already running, and composing a DAG from reusable fragments
+4. **06 → 22**: workflow layer, from simple linear to dynamic placement, cancellation, pause/resume, step breakpoints, querying history by label, human-in-the-loop signals, breakpoint matchers chosen at submit, submit hooks that choose them for every DAG, arming them on a DAG that is already running, composing a DAG from reusable fragments, and allowing one active run per key
 
 ## Common shape
 
