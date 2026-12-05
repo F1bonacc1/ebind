@@ -45,4 +45,10 @@ const (
 	ErrKindDeadline       = "deadline"
 	ErrKindArgCount       = "arg_count"
 	ErrKindArgType        = "arg_type"
+	// ErrKindMaxDeliveries: a delivery arrived past the worker's MaxDeliver
+	// attempt cap, so every earlier delivery ended with no decision (a crash,
+	// a lost lease, a failed completion write). The worker ends the task
+	// without running the handler. A handler error at the cap's own
+	// delivery keeps its own kind. Not retryable.
+	ErrKindMaxDeliveries = "max_deliveries"
 )
