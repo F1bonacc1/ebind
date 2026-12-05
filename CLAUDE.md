@@ -112,6 +112,7 @@ workflow/
   matcher.go             BPMatcher (position × step|fn|label pattern, path.Match globs) + Key/Validate/Matches (pure); gate use in state.go bpArmed
   signal.go              external signals: Signal (deliver), ComputeSignals/ListSignalInfo (observability)
   exclusive.go           ExclusiveKey SubmitOption, claimExclusiveKeys (Submit's leader-read claim), LatestForKey, releaseExclusiveKeys (DeleteDAG)
+  exit.go                ExitHandler/ExitOutcomeRef (#45): Submit rules (validateExitSteps), resolveExitOutcome, decideExit (meta CAS running→finalizing); gates in state.go (exitBlocks), driven by scheduler.go advanceExit
   hook.go                workflow.StepHook (implements worker.StepHook); done = status+result in one commit; persists error_kind+message on failure
   context.go             FromContext — dynamic step addition
   await.go               Await[T] via KV WatchResult + DAGInfo
@@ -151,11 +152,14 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/submit_atomic_test.go` (create failure, lost commit reply + retry, ctx canceled before/after commit, root enqueue failure, size limit)
   - `workflow/step_result_test.go` (a done step always has its result: failed result write leaves the step not done, duplicate success keeps the first result, replay repairs a missing result, stale commit retries)
   - `workflow/exclusive_test.go` (held while running/pausing/paused/StartPaused, takeover after done/failed/canceled or a missing holder, DeleteDAG frees, LatestForKey, several keys, submit hook, uncertain-commit retry, 50-way race)
+  - `workflow/exit_state_test.go` (pure exit gate: not ready while any other step runs, decision after done/failed/cascade skip, cancel stragglers, final-status table, fence signal ignored, DAGs without exit handlers unchanged)
+  - `workflow/exit_handler_test.go` (runs once after done/failed/cancel; Cancel of a paused DAG; Cancel after the decision; sweep repairs lost events and cancels stragglers; Cancel vs last completion, 200 rounds; Pause never holds it; dynamic rules; Submit validation; several handlers)
   - `workflow/terminal_guard_test.go` (late/contradictory completion reports leave terminal steps and final DAGs unchanged; finalize from stored steps; sweep finalizes a lost last completion; event Nak/Ack settlement)
 - **Integration** — real in-process NATS via `embed.StartNode`:
   - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete; exclusive key claims: stale claim writes nothing, takeover, CAS delete, no revision reuse after delete, takeover over a pinned ID's tombstones, key records never listed as DAGs)
   - `workflow/exclusive_nats_test.go` (Submit races on one key through NatsStore: first claim and takeover; delete + pinned resubmit)
   - `workflow/store_noresponders_test.go` (CreateDAG and CompleteStep retry `no responders` while the KV stream has no subjects, give up after `noRespondersRetryFor`, never retry an uncertain commit)
+  - `workflow/exit_handler_integration_test.go` (Cancel while a step runs: the exit handler runs once after it, the DAG is finalizing meanwhile, the exclusive key is held until the DAG is final)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
   - `workflow/store_complete_test.go` (CompleteStep contract on Mem + Nats: commits both, stale writes neither, never creates, empty result, wakes WatchResult)
   - `workflow/events_nats_settle_test.go` (NatsBus: a Nak'ed event is redelivered, every delivery carries the original `PublishedAt`)
@@ -168,6 +172,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `e2e/bucket_startup_race_e2e_test.go` (9 processes create the bucket at once on a fresh cluster, 5 rounds: converges to R=3 + atomic publish)
   - `e2e/atomic_submit_e2e_test.go` (900-step Submits across a KV stream-leader kill: every DAG complete or absent)
   - `e2e/exclusive_key_e2e_test.go` (a paused holder keeps its key while contenders hammer it through a leader kill; takeover race with the old leader down: one winner, no loser DAG)
+  - `e2e/exit_handler_e2e_test.go` (KV stream leader killed between the last step's completion and the exit dispatch, natural end and after Cancel: the exit handler runs exactly once with the right outcome)
   - `e2e/lease_e2e_test.go` (heartbeat lease across a kill of the worker's node and of its consumer leader; dead-worker takeover)
 
 Run patterns:
@@ -491,6 +496,47 @@ release-on-failure exists or is needed. Invariants:
   between leaves a key pointing to a missing DAG, which is free.
 - Keys count toward `MaxSubmitBatch` (checked after hooks, since a hook may
   add keys).
+
+### Exit handlers: the outcome is decided once, by a meta CAS
+`ExitHandler()` steps (#45) run once after every other step ("body") is
+terminal, whatever the outcome, Cancel included. Lifecycle, only for DAGs with
+exit handlers (`DAGMeta.ExitHandlers`, fixed at Submit):
+`running →(body terminal: scheduler/sweep decideExit) finalizing, Outcome=done|failed`;
+`running|pausing|paused →(Cancel) finalizing, Outcome=canceled`;
+`finalizing →(every step terminal: maybeFinalize) Outcome` (done becomes failed
+if a non-optional exit handler did not end done). Invariants:
+- **One decision.** Both arrows into finalizing are CAS writes on meta; the
+  loser re-reads and stops. `Outcome` never changes after: every dispatch
+  resolves `ExitOutcomeRef` from it, which is what keeps msg-id dedupe of the
+  exit handler's enqueues valid (same reason signals are first-wins). Never
+  derive the outcome at dispatch time.
+- **Decide from stored records.** `decideExit` lists steps fresh (like
+  `maybeFinalize`), never from a scheduler's in-memory state.
+- **Pure gate** (`exitBlocks`): an exit handler is ready only under finalizing
+  with every body step terminal; a body step is never ready under finalizing.
+  Under finalizing the scheduler and sweep cancel pending body steps
+  (`StragglersToCancel`: a step Cancel's list missed, a racing dynamic add).
+  `cancelStep` returns the record it ends with: a step that started meanwhile
+  must keep the exit handlers waiting.
+- **Exit handlers are never Held.** `fencePendingSteps` and `StartPaused` skip
+  them; Pause/Resume refuse finalizing. Holding one would strand it when a
+  Pause loses its meta CAS to the decision (nothing releases holds under
+  finalizing). Stop before clean-up with `BreakBefore`.
+- **Old-worker fence.** Every exit handler carries `exitFenceSignal`
+  (`__ebind/exit`) in WaitSignals; nothing delivers it, so a worker older than
+  this feature never dispatches the step. New code skips that name in
+  `signalBlocks`, `ComputeSignals` and `Debug`; `Signal` and Submit reject the
+  `__ebind` prefix. A BPFence token can't do this: an older
+  `pruneStaleFenceTokens` drops tokens it does not know. Older workers' Cancel
+  still writes `canceled` over finalizing (exit handlers never run), so every
+  worker must be upgraded before such DAGs are submitted.
+- **Not terminal.** finalizing holds exclusive keys, accepts breakpoint arming,
+  and refuses dynamic steps (`ErrDAGFinalizing`, or `ErrDAGCanceled` when the
+  outcome is canceled). Exit handlers have no deps except `RefOrDefault` of
+  body steps; nothing depends on them; dynamic steps can't be exit handlers.
+- `enqueueReady` writes the running/skipped status it persists back into the
+  in-memory state, so `advanceExit`'s second `enqueueReady` in the same pass
+  does not dispatch a step twice.
 
 ### Operator tools open, never create-or-update
 `NewFromNATS`/`NewNatsStore`/`NewNatsBus` use `CreateOrUpdate*`, which rewrites the whole bucket/stream config (replicas included) to whatever the caller passes. Only the deployment that owns the infrastructure (workers) may call them. `ebctl` and any other tool that attaches to a running deployment must use `OpenFromNATS` (`OpenNatsStore`/`OpenNatsBus`), which opens existing resources and errors if they are missing. Before v0.9 ebctl defaulted `--replicas 1` through the create path and silently scaled R=3 deployments to R=1. Regression test: `cmd/ebctl/open_only_test.go`.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -128,8 +129,19 @@ func Debug(ctx context.Context, wf *Workflow, dagID string) (DAGDebug, error) {
 		for _, dep := range s.OptionalDeps {
 			classify(dep)
 		}
+		if s.ExitHandler {
+			// An exit handler waits for every other step to end.
+			for _, other := range steps {
+				if !other.ExitHandler && !other.IsTerminal() && !slices.Contains(waiting, other.StepID) {
+					waiting = append(waiting, other.StepID)
+				}
+			}
+		}
 		var waitingSignals []string
 		for _, name := range s.WaitSignals {
+			if name == exitFenceSignal {
+				continue
+			}
 			if _, ok := dagState.Signals[name]; !ok {
 				waitingSignals = append(waitingSignals, name)
 			}
@@ -225,8 +237,12 @@ func WriteDebug(w io.Writer, dbg DAGDebug) error {
 	if n := CountWaitingSteps(dbg.Signals); n > 0 {
 		sigStr = fmt.Sprintf("  ⚑ %d waiting on signal", n)
 	}
-	if _, err := fmt.Fprintf(w, "DAG %s  [%s]%s%s%s%s%s\n",
-		dbg.Meta.ID, statusHeaderLabel(dbg.Meta.Status), ageStr, pausedStr, totalStr, bpStr, sigStr); err != nil {
+	outcomeStr := ""
+	if dbg.Meta.Status == DAGStatusFinalizing && dbg.Meta.Outcome != "" {
+		outcomeStr = fmt.Sprintf("  outcome %s, exit handlers running", dbg.Meta.Outcome)
+	}
+	if _, err := fmt.Fprintf(w, "DAG %s  [%s]%s%s%s%s%s%s\n",
+		dbg.Meta.ID, statusHeaderLabel(dbg.Meta.Status), outcomeStr, ageStr, pausedStr, totalStr, bpStr, sigStr); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(w, "  steps: %d done, %d failed, %d skipped, %d canceled, %d pending, %d running\n",
@@ -369,6 +385,8 @@ func statusHeaderLabel(s DAGStatus) string {
 		return "PAUSING"
 	case DAGStatusPaused:
 		return "PAUSED"
+	case DAGStatusFinalizing:
+		return "FINALIZING"
 	}
 	return string(s)
 }
@@ -400,6 +418,9 @@ func humanDuration(d time.Duration) string {
 
 func stepAnnotation(s StepDebug) string {
 	var parts []string
+	if s.ExitHandler {
+		parts = append(parts, "exit-handler")
+	}
 	if s.Optional {
 		parts = append(parts, "optional")
 	}

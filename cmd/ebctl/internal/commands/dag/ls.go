@@ -130,9 +130,13 @@ func newLsCmd(c *cli.Context) *cobra.Command {
 				if len(m.Labels) > 0 {
 					labels = strings.Join(m.Labels, ",")
 				}
+				status := string(m.Status)
+				if m.Status == workflow.DAGStatusFinalizing && m.Outcome != "" {
+					status += "(" + string(m.Outcome) + ")"
+				}
 				rows = append(rows, []string{
 					m.ID,
-					string(m.Status),
+					status,
 					stepSum,
 					labels,
 					format.Age(m.CreatedAt),
@@ -142,7 +146,7 @@ func newLsCmd(c *cli.Context) *cobra.Command {
 			return c.Printer.Table(cmd.OutOrStdout(), headers, rows)
 		},
 	}
-	cmd.Flags().StringVar(&statusFilter, "status", "", "filter by status: running|done|failed|canceled|pausing|paused")
+	cmd.Flags().StringVar(&statusFilter, "status", "", "filter by status: running|finalizing|done|failed|canceled|pausing|paused")
 	cmd.Flags().DurationVar(&since, "since", 0, "only DAGs created within this duration (e.g. 1h)")
 	cmd.Flags().IntVar(&limit, "limit", 0, "max rows (0 = unlimited)")
 	cmd.Flags().BoolVar(&bpBlockedOnly, "bp-blocked", false, "only DAGs with at least one step blocked at a breakpoint")

@@ -19,6 +19,10 @@ var ErrDAGNotFound = errors.New("workflow: DAG not found")
 // ErrDAGCanceled is returned when a DAG no longer accepts new work because it was canceled.
 var ErrDAGCanceled = errors.New("workflow: DAG canceled")
 
+// ErrDAGFinalizing is returned when a DAG no longer accepts new steps because
+// its outcome is decided and only its exit handlers run (DAGStatusFinalizing).
+var ErrDAGFinalizing = errors.New("workflow: DAG finalizing")
+
 // ErrStepNotFound is returned when a step ID is not registered in the DAG.
 var ErrStepNotFound = errors.New("workflow: step not found")
 

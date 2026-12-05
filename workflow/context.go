@@ -72,6 +72,14 @@ func (c *ContextDAG) StepOpts(id string, fn any, opts []StepOption, args ...any)
 	if meta.Status == DAGStatusCanceled {
 		return nil, ErrDAGCanceled
 	}
+	if meta.Status == DAGStatusFinalizing {
+		// The outcome is decided: nothing new runs, and a step added through
+		// a stale read is canceled by the scheduler (StragglersToCancel).
+		if meta.Outcome == DAGStatusCanceled {
+			return nil, ErrDAGCanceled
+		}
+		return nil, ErrDAGFinalizing
+	}
 
 	desc, err := task.Describe(fn)
 	if err != nil {
@@ -94,6 +102,12 @@ func (c *ContextDAG) StepOpts(id string, fn any, opts []StepOption, args ...any)
 	}
 	if err := validateStepSignals(s); err != nil {
 		return nil, err
+	}
+	if s.exit {
+		return nil, fmt.Errorf("workflow: dynamic step %q: ExitHandler is only allowed at Submit", id)
+	}
+	if hasExitOutcomeArg(args) {
+		return nil, fmt.Errorf("workflow: dynamic step %q: ExitOutcomeRef is only for exit handlers", id)
 	}
 	// Implicit parent dep is required (cascade-skip if parent fails) — consistent
 	// with the expectation that dynamic work should not run if the handler failed.

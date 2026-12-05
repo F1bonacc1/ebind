@@ -146,10 +146,45 @@ func (s *Scheduler) sweep(ctx context.Context) error {
 			ready := state.ReadyToRun()
 			err = s.enqueueReady(ctx, state, ready)
 			s.markBlockedBreakpoints(ctx, state)
+			// Repair: every other step is terminal but the exit-handler
+			// outcome was never decided (the last completion event was
+			// lost, or its handler died before the decision).
+			if err == nil {
+				err = s.advanceExit(ctx, state)
+			}
 			// Repair: every step is terminal but the meta is still running,
 			// because the last completion event was lost (its handling kept
 			// failing past EventRetryWindow, or a publish was lost). Nothing
 			// else would ever finalize it.
+			if err == nil {
+				err = s.maybeFinalize(ctx, state)
+			}
+			s.mu.Unlock()
+			_ = err
+
+		case DAGStatusFinalizing:
+			// Repair for a DAG whose outcome is decided: cancel steps that
+			// Cancel's list missed, dispatch exit handlers whose dispatch
+			// was lost, and write the final status once they have all
+			// ended (a lost last completion event).
+			state, err := s.loadState(ctx, dag.ID)
+			if err != nil {
+				continue
+			}
+			if err := s.refreshMeta(ctx, state); err != nil {
+				continue
+			}
+			if releaseOrphanedBPFences(ctx, s.wf.Store, dag.ID, state) {
+				if state, err = s.loadState(ctx, dag.ID); err != nil {
+					continue
+				}
+				if err := s.refreshMeta(ctx, state); err != nil {
+					continue
+				}
+			}
+			s.mu.Lock()
+			err = s.advanceExit(ctx, state)
+			s.markBlockedBreakpoints(ctx, state)
 			if err == nil {
 				err = s.maybeFinalize(ctx, state)
 			}
@@ -355,6 +390,11 @@ func (s *Scheduler) onCompleted(ctx context.Context, state *DAGState, ev Event) 
 	}
 	// Advisory observability marks for steps now stopped at a breakpoint.
 	s.markBlockedBreakpoints(ctx, state)
+	// Exit handlers: decide the outcome once every other step is terminal,
+	// cancel stragglers of a decided DAG, dispatch the exit handlers.
+	if err := s.advanceExit(ctx, state); err != nil {
+		return err
+	}
 
 	// ----- pausing→paused auto-transition (SG-04) -----
 	if state.Meta.Status == DAGStatusPausing {
@@ -402,6 +442,9 @@ func (s *Scheduler) onStepAdded(ctx context.Context, state *DAGState) error {
 	}
 	// Advisory observability marks for steps now stopped at a breakpoint.
 	s.markBlockedBreakpoints(ctx, state)
+	if err := s.advanceExit(ctx, state); err != nil {
+		return err
+	}
 	// If this is a resume and all steps are already terminal, finalize.
 	if state.AllStepsTerminal() {
 		return s.finalizeDAG(ctx, state)
@@ -425,7 +468,7 @@ func (s *Scheduler) enqueueReady(ctx context.Context, state *DAGState, ready []s
 	if err := s.refreshMeta(ctx, state); err != nil {
 		return err
 	}
-	if state.Meta.Status != DAGStatusRunning {
+	if state.Meta.Status != DAGStatusRunning && state.Meta.Status != DAGStatusFinalizing {
 		return nil
 	}
 	stillReady := state.ReadyToRun()
@@ -450,6 +493,11 @@ func (s *Scheduler) enqueueReady(ctx context.Context, state *DAGState, ready []s
 			}
 			return err
 		}
+		// Keep the in-memory view in step with the write: a later
+		// ReadyToRun in the same pass (advanceExit) must not dispatch the
+		// step again.
+		rec.Status = StatusRunning
+		state.Steps[id] = rec
 		var rawArgs []json.RawMessage
 		if err := json.Unmarshal(rec.ArgsJSON, &rawArgs); err != nil {
 			return err
@@ -460,14 +508,17 @@ func (s *Scheduler) enqueueReady(ctx context.Context, state *DAGState, ready []s
 		}
 		if skip {
 			// Cascade-skip required-ref dependent.
-			_ = s.persistStatus(ctx, state.Meta.ID, id, StatusSkipped)
+			if s.persistStatus(ctx, state.Meta.ID, id, StatusSkipped) == nil {
+				rec.Status = StatusSkipped
+				state.Steps[id] = rec
+			}
 			// Publish a synthetic skipped event so dependents can also advance.
 			// Best-effort: the leader sweep backstops a lost publish.
 			_ = publishEvent(ctx, s.wf.Bus,
 				Event{Kind: EventCompleted, DAGID: state.Meta.ID, StepID: id, Status: StatusSkipped})
 			continue
 		}
-		if err := enqueueStep(ctx, s.wf.Enq, rec, state.Steps, results, statuses, state.Signals); err != nil {
+		if err := enqueueStep(ctx, s.wf.Enq, rec, state.Steps, results, statuses, state.Signals, state.Meta.Outcome); err != nil {
 			return err
 		}
 	}
@@ -657,6 +708,10 @@ func (s *Scheduler) releaseOrphanedHolds(ctx context.Context, dagID string, stat
 // finalizeDAG transitions the DAG to its final status (done/failed) using
 // AllStepsTerminal + DeriveFinalStatus. Reads fresh meta for CAS safety.
 func (s *Scheduler) finalizeDAG(ctx context.Context, state *DAGState) error {
+	if state.hasExitHandlers() {
+		// Final only from finalizing, decided from stored records.
+		return s.maybeFinalize(ctx, state)
+	}
 	finalStatus := state.DeriveFinalStatus()
 	meta, rev, err := s.wf.Store.GetMeta(ctx, state.Meta.ID)
 	if err != nil {
@@ -673,9 +728,11 @@ func (s *Scheduler) finalizeDAG(ctx context.Context, state *DAGState) error {
 }
 
 // maybeFinalize writes the DAG's final status (done or failed) when every step
-// is terminal. Only a running DAG is finalized: a final meta (done, failed,
-// canceled) never changes, and a pausing or paused DAG has its own path
-// (finalizeDAG, the sweep's paused case).
+// is terminal. Only a running DAG, or a finalizing one (exit handlers), is
+// finalized: a final meta (done, failed, canceled) never changes, and a
+// pausing or paused DAG has its own path (finalizeDAG, the sweep's paused
+// case). A DAG with exit handlers is final only from finalizing, with the
+// status its decided outcome gives (DAGState.Terminal).
 //
 // state is only a cheap pre-check. The decision is made from a fresh read of
 // the stored step records, which are final once terminal, never from the
@@ -691,7 +748,7 @@ func (s *Scheduler) maybeFinalize(ctx context.Context, state *DAGState) error {
 	if err != nil {
 		return err
 	}
-	if meta.Status != DAGStatusRunning {
+	if meta.Status != DAGStatusRunning && meta.Status != DAGStatusFinalizing {
 		return nil
 	}
 	steps, err := s.wf.Store.ListSteps(ctx, state.Meta.ID)
@@ -708,6 +765,39 @@ func (s *Scheduler) maybeFinalize(ctx context.Context, state *DAGState) error {
 	}
 	meta.Status = status
 	return s.wf.Store.PutMeta(ctx, state.Meta.ID, meta, rev)
+}
+
+// advanceExit drives the exit phase of a DAG with exit handlers; a no-op for
+// any other DAG. On a running DAG whose other steps are all terminal it
+// decides the outcome (decideExit: meta CAS to finalizing). On a finalizing
+// DAG it cancels the pending steps that are not exit handlers (nothing would
+// ever run them) and dispatches the exit handlers once every other step is
+// terminal. Every step is idempotent, so a replayed event or the sweep can
+// run it again.
+func (s *Scheduler) advanceExit(ctx context.Context, state *DAGState) error {
+	if !state.hasExitHandlers() {
+		return nil
+	}
+	if _, due := state.NeedsExitDecision(); due {
+		meta, _, err := decideExit(ctx, s.wf.Store, state.Meta.ID)
+		if err != nil {
+			return err
+		}
+		state.Meta = meta
+	}
+	if state.Meta.Status != DAGStatusFinalizing {
+		return nil
+	}
+	for _, id := range state.StragglersToCancel() {
+		// The returned record, not "canceled": a step that started
+		// meanwhile keeps the exit handlers waiting until it ends.
+		rec, err := cancelStep(ctx, s.wf, state.Meta.ID, id)
+		if err != nil {
+			return err
+		}
+		state.Steps[id] = rec
+	}
+	return s.enqueueReady(ctx, state, state.ReadyToRun())
 }
 
 // refreshMeta replaces state.Meta with the leader's copy (GetMetaLatest).
