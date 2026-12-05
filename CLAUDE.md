@@ -151,6 +151,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/terminal_guard_test.go` (late/contradictory completion reports leave terminal steps and final DAGs unchanged; finalize from stored steps; sweep finalizes a lost last completion; event Nak/Ack settlement)
 - **Integration** — real in-process NATS via `embed.StartNode`:
   - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete)
+  - `workflow/store_noresponders_test.go` (CreateDAG and CompleteStep retry `no responders` while the KV stream has no subjects, give up after `noRespondersRetryFor`, never retry an uncertain commit)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
   - `workflow/store_complete_test.go` (CompleteStep contract on Mem + Nats: commits both, stale writes neither, never creates, empty result, wakes WatchResult)
   - `workflow/events_nats_settle_test.go` (NatsBus: a Nak'ed event is redelivered, every delivery carries the original `PublishedAt`)
@@ -410,6 +411,14 @@ sees part of a DAG. Invariants:
 - **Limits.** Server `max_batch_size` (1000 messages) caps a DAG at 999 steps
   (`Workflow.MaxSubmitBatch`, checked before hooks: `ErrDAGTooLarge`). At most
   50 open batches per stream: `429 too many inflight` is retried with backoff.
+- **Raw requests get no nats.go retries.** A batch is sent with core
+  requests, not `jetstream.Publish`, so it misses nats.go's built-in retry of
+  `no responders` (a server that does not know the stream's subject yet,
+  right after the stream is created or during a leader change).
+  `publishAtomicRetry` retries it for `noRespondersRetryFor` (2s), only
+  before the commit (`retryNoResponders`): an error wrapped in
+  `ErrSubmitUncertain` is never retried. Every transient retry lives in
+  `publishAtomicRetry`, so CreateDAG and CompleteStep share them.
 - **The flag.** `allow_atomic` lives on the bucket's stream, and
   `KeyValueConfig` cannot set it: anything calling `CreateOrUpdateKeyValue`
   resets it to false. `NewNatsStore` (`openOrCreateBucket`) creates the KV
