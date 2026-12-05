@@ -359,6 +359,11 @@ func validateStepSignals(s *Step) error {
 	if slices.Contains(stepSignalArgs(s.args), "") {
 		return fmt.Errorf("workflow: step %q: SignalRef name must be non-empty", s.id)
 	}
+	for _, name := range s.waitSignalNames() {
+		if isReservedSignal(name) {
+			return fmt.Errorf("workflow: step %q: signal name %q is reserved (prefix %q)", s.id, name, reservedSignalPrefix)
+		}
+	}
 	return nil
 }
 
@@ -480,6 +485,10 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		d.mu.Unlock()
 		return err
 	}
+	if err := d.validateExitSteps(); err != nil {
+		d.mu.Unlock()
+		return err
+	}
 	for _, s := range d.steps {
 		if s.placement != nil && s.placement.Mode == PlacementHere {
 			d.mu.Unlock()
@@ -572,6 +581,11 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		meta.Status = DAGStatusPaused
 		meta.PausedAt = now
 	}
+	for _, s := range d.steps {
+		if s.exit {
+			meta.ExitHandlers = append(meta.ExitHandlers, s.id)
+		}
+	}
 	recs := make(map[string]StepRecord, len(d.steps))
 	ordered := make([]StepRecord, 0, len(d.steps))
 	for _, s := range d.steps {
@@ -604,7 +618,13 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 			Placement:    placement,
 			AddedAt:      now,
 		}
-		if so.startPaused {
+		if s.exit {
+			rec.ExitHandler = true
+			rec.WaitSignals = []string{exitFenceSignal}
+		}
+		if so.startPaused && !s.exit {
+			// Exit handlers are never held: they can't run before the
+			// outcome is decided, and a finalizing DAG can't be paused.
 			// Held at create: there is never an unheld pending root for a
 			// sweep to dispatch. Resume's releaseHeldSteps clears it.
 			rec.Held = true
@@ -727,7 +747,7 @@ func (d *DAG) dispatchRoots(ctx context.Context, wf *Workflow, recs map[string]S
 	}
 	var sigSnap map[string]SignalRecord
 	for _, s := range d.steps {
-		if len(s.allDeps()) == 0 && len(s.waitSignalNames()) > 0 {
+		if len(s.allDeps()) == 0 && !s.exit && len(s.waitSignalNames()) > 0 {
 			sigs, err := wf.Store.ListSignals(ctx, d.id)
 			if err != nil {
 				return false
@@ -738,8 +758,8 @@ func (d *DAG) dispatchRoots(ctx context.Context, wf *Workflow, recs map[string]S
 	}
 	ok := true
 	for _, s := range d.steps {
-		if len(s.allDeps()) != 0 {
-			continue
+		if len(s.allDeps()) != 0 || s.exit {
+			continue // exit handlers run after the rest; the scheduler dispatches them
 		}
 		if !d.dispatchRoot(ctx, wf, meta, s.id, recs, revs[s.id], sigSnap) {
 			ok = false
@@ -792,7 +812,7 @@ func (d *DAG) dispatchRoot(ctx context.Context, wf *Workflow, meta DAGMeta, id s
 		runRev, err := wf.Store.PutStep(ctx, d.id, id, next, rev)
 		if err == nil {
 			recs[id] = next
-			if err := enqueueStep(ctx, wf.Enq, next, recs, nil, nil, sigSnap); err != nil {
+			if err := enqueueStep(ctx, wf.Enq, next, recs, nil, nil, sigSnap, ""); err != nil {
 				// Running but never enqueued: nothing would ever dispatch
 				// it (the scheduler and the sweep only dispatch pending
 				// steps). Put it back to pending; if that CAS loses, a
@@ -817,8 +837,9 @@ func (d *DAG) dispatchRoot(ctx context.Context, wf *Workflow, meta DAGMeta, id s
 }
 
 // enqueueStep resolves Ref args against provided results + statuses (nil for
-// root-only calls) and SigRef args against delivered signals, then publishes
-// the task envelope via the Enqueuer.
+// root-only calls), SigRef args against delivered signals and ExitOutcomeRef
+// args against outcome (DAGMeta.Outcome; "" before it is decided), then
+// publishes the task envelope via the Enqueuer.
 // Returns any ResolveArgs error; a cascade-skip signal is a nil-error return
 // with the caller expected to mark the step skipped before calling.
 func enqueueStep(
@@ -829,10 +850,15 @@ func enqueueStep(
 	results map[string]json.RawMessage,
 	statuses map[string]StepStatus,
 	signals map[string]SignalRecord,
+	outcome DAGStatus,
 ) error {
 	var rawArgs []json.RawMessage
 	if err := json.Unmarshal(rec.ArgsJSON, &rawArgs); err != nil {
 		return fmt.Errorf("unmarshal args: %w", err)
+	}
+	rawArgs, err := resolveExitOutcome(rawArgs, outcome)
+	if err != nil {
+		return err
 	}
 	resolved, skip, err := ResolveArgs(rawArgs, results, statuses, signals)
 	if err != nil {

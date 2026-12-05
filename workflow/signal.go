@@ -32,9 +32,14 @@ import (
 //
 // A signal delivered while the DAG is paused or pausing is persisted and takes
 // effect when Resume re-opens scheduling.
+//
+// Names starting with "__ebind" are reserved for ebind's own use and refused.
 func Signal(ctx context.Context, wf *Workflow, dagID, name string, payload any) (bool, error) {
 	if name == "" {
 		return false, fmt.Errorf("workflow: signal name must be non-empty")
+	}
+	if isReservedSignal(name) {
+		return false, fmt.Errorf("workflow: signal name %q is reserved (prefix %q)", name, reservedSignalPrefix)
 	}
 	meta, _, err := wf.Store.GetMeta(ctx, dagID)
 	if err != nil {
@@ -109,7 +114,11 @@ func ComputeSignals(meta DAGMeta, steps []StepRecord, sigs []SignalRecord) []Sig
 		names = append(names, name)
 	}
 	for _, s := range steps {
-		names = append(names, s.WaitSignals...)
+		for _, name := range s.WaitSignals {
+			if name != exitFenceSignal { // internal fence, not a signal anyone sends
+				names = append(names, name)
+			}
+		}
 	}
 	names = dedupeStrings(names)
 	sort.Strings(names)

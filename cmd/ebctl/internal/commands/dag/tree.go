@@ -117,6 +117,9 @@ func writeNode(w io.Writer, id string, byID map[string]workflow.StepRecord, chil
 	if bpBlocked[id] {
 		bpSuffix = " ⦿bp"
 	}
+	if rec.ExitHandler {
+		bpSuffix += " (exit handler)"
+	}
 	fmt.Fprintf(w, "%s%s %s %s [%s]%s\n", prefix, connector, glyph(rec.Status), id, rec.Status, bpSuffix)
 	childPrefix := prefix
 	if last {

@@ -33,6 +33,9 @@ type Step struct {
 	// via stepSignalArgs at record-build time.
 	waitSignals    []string
 	hasWaitSignals bool
+
+	// exit marks an exit handler (ExitHandler()).
+	exit bool
 }
 
 // ID returns the stable step ID within its DAG.

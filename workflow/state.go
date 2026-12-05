@@ -19,6 +19,12 @@ const (
 	DAGStatusCanceled DAGStatus = "canceled"
 	DAGStatusPausing  DAGStatus = "pausing"
 	DAGStatusPaused   DAGStatus = "paused"
+	// DAGStatusFinalizing: the DAG's outcome is decided (DAGMeta.Outcome) and
+	// its exit handlers (ExitHandler steps) are running or about to run. Only
+	// a DAG with exit handlers ever has it. Not terminal: the DAG still holds
+	// its exclusive keys, and it becomes done, failed or canceled once every
+	// exit handler has ended.
+	DAGStatusFinalizing DAGStatus = "finalizing"
 )
 
 // BPState is the per-position breakpoint lifecycle persisted on StepRecord.
@@ -74,6 +80,17 @@ type DAGMeta struct {
 	// (ExclusiveKey). Fixed for the DAG's lifetime; DeleteDAG reads them to
 	// remove the key records that still point to the DAG.
 	ExclusiveKeys []string `json:"exclusive_keys,omitempty"`
+	// ExitHandlers are the IDs of the DAG's exit-handler steps (ExitHandler),
+	// fixed at Submit. Cancel reads them here, never from a step list.
+	ExitHandlers []string `json:"exit_handlers,omitempty"`
+	// Outcome is the decided outcome of a DAG with exit handlers: done,
+	// failed or canceled. Written once, by the CAS that moves the meta to
+	// DAGStatusFinalizing, and never changed after: every dispatch of an
+	// exit handler resolves ExitOutcomeRef from it, so duplicate enqueues
+	// carry the same payload. The final status is derived from it.
+	Outcome DAGStatus `json:"outcome,omitempty"`
+	// FinalizingAt is when the outcome was decided.
+	FinalizingAt time.Time `json:"finalizing_at,omitempty"`
 }
 
 // StepRecord is stored per-step (key: <dag_id>.step.<step_id>).
@@ -116,7 +133,13 @@ type StepRecord struct {
 	// must be delivered (workflow.Signal) before the step can start. Immutable
 	// config, fixed at Submit / dynamic StepOpts. Union of WaitForSignal()
 	// options and SignalRef() args.
-	WaitSignals []string          `json:"wait_signals,omitempty"`
+	WaitSignals []string `json:"wait_signals,omitempty"`
+	// ExitHandler marks an exit-handler step: it runs once, after every other
+	// step is terminal and the DAG's outcome is decided (DAGStatusFinalizing).
+	// Its WaitSignals always holds exitFenceSignal, which nothing delivers: a
+	// worker older than this field sees a step waiting on a signal and never
+	// dispatches it. New code ignores that name.
+	ExitHandler bool              `json:"exit_handler,omitempty"`
 	Policy      *task.RetryPolicy `json:"policy,omitempty"` // per-step override
 	Placement   *PlacementSpec    `json:"placement,omitempty"`
 	WorkerID    string            `json:"worker_id,omitempty"`
@@ -159,7 +182,8 @@ type DAGState struct {
 func (s *DAGState) ReadyToRun() []string {
 	var out []string
 	for id, step := range s.Steps {
-		if step.Status != StatusPending || step.Held || s.beforeBPBlocks(step) || s.signalBlocks(step) {
+		if step.Status != StatusPending || step.Held || s.beforeBPBlocks(step) || s.signalBlocks(step) ||
+			s.exitBlocks(step) {
 			continue
 		}
 		if s.depsSatisfied(step) {
@@ -167,6 +191,100 @@ func (s *DAGState) ReadyToRun() []string {
 		}
 	}
 	return out
+}
+
+// exitBlocks is the exit-phase gate. An exit handler runs only once the
+// outcome is decided (meta finalizing) and every other step is terminal. A
+// step that is not an exit handler never starts once the outcome is decided.
+func (s *DAGState) exitBlocks(step StepRecord) bool {
+	if step.ExitHandler {
+		return s.Meta.Status != DAGStatusFinalizing || !s.bodyTerminal()
+	}
+	return s.Meta.Status == DAGStatusFinalizing
+}
+
+// hasExitHandlers reports whether the DAG declares exit handlers.
+func (s *DAGState) hasExitHandlers() bool {
+	if len(s.Meta.ExitHandlers) > 0 {
+		return true
+	}
+	for _, step := range s.Steps {
+		if step.ExitHandler {
+			return true
+		}
+	}
+	return false
+}
+
+// bodyTerminal reports whether every step that is not an exit handler is
+// terminal. False when there is no such step.
+func (s *DAGState) bodyTerminal() bool {
+	body := false
+	for _, step := range s.Steps {
+		if step.ExitHandler {
+			continue
+		}
+		body = true
+		if !step.IsTerminal() {
+			return false
+		}
+	}
+	return body
+}
+
+// bodyOutcome is the outcome the steps that are not exit handlers decide:
+// failed if any non-optional one failed or was skipped, else done.
+func (s *DAGState) bodyOutcome() DAGStatus {
+	for _, step := range s.Steps {
+		if !step.ExitHandler && !step.Optional && (step.Status == StatusFailed || step.Status == StatusSkipped) {
+			return DAGStatusFailed
+		}
+	}
+	return DAGStatusDone
+}
+
+// NeedsExitDecision reports whether a running DAG with exit handlers is ready
+// to decide its outcome (every other step terminal), and the outcome.
+func (s *DAGState) NeedsExitDecision() (DAGStatus, bool) {
+	if s.Meta.Status != DAGStatusRunning || !s.hasExitHandlers() || !s.bodyTerminal() {
+		return "", false
+	}
+	return s.bodyOutcome(), true
+}
+
+// StragglersToCancel returns the pending steps of a finalizing DAG that are
+// not exit handlers: a step Cancel's list missed, or one added dynamically
+// while the outcome was being decided. Nothing will ever run them.
+func (s *DAGState) StragglersToCancel() []string {
+	if s.Meta.Status != DAGStatusFinalizing {
+		return nil
+	}
+	var out []string
+	for id, step := range s.Steps {
+		if !step.ExitHandler && step.Status == StatusPending {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// exitFinalStatus is the final status of a finalizing DAG whose steps are all
+// terminal: the decided outcome, except that a done outcome becomes failed
+// when a non-optional exit handler did not end done.
+func (s *DAGState) exitFinalStatus() DAGStatus {
+	outcome := s.Meta.Outcome
+	if outcome == "" {
+		outcome = s.bodyOutcome()
+	}
+	if outcome != DAGStatusDone {
+		return outcome
+	}
+	for _, step := range s.Steps {
+		if step.ExitHandler && !step.Optional && step.Status != StatusDone {
+			return DAGStatusFailed
+		}
+	}
+	return DAGStatusDone
 }
 
 // breakpointArmed reports whether any of the step's breakpoint labels is in
@@ -288,6 +406,9 @@ func (s *DAGState) afterBPHolds(step StepRecord) bool {
 // gates — the three fences compose and are released separately.
 func (s *DAGState) signalBlocks(step StepRecord) bool {
 	for _, name := range step.WaitSignals {
+		if name == exitFenceSignal {
+			continue // old-worker fence only; exitBlocks is the real gate
+		}
 		if _, ok := s.Signals[name]; !ok {
 			return true
 		}
@@ -318,7 +439,9 @@ func (s *DAGState) WaitingOnSignals() []string {
 func (s *DAGState) BlockedAtBefore() []string {
 	var out []string
 	for id, step := range s.Steps {
-		if step.Status != StatusPending || !s.beforeBPBlocks(step) {
+		if step.Status != StatusPending || !s.beforeBPBlocks(step) || s.exitBlocks(step) {
+			// An exit handler arrives at its breakpoint only once the
+			// outcome is decided and every other step has ended.
 			continue
 		}
 		if s.depsSatisfied(step) {
@@ -373,6 +496,9 @@ func (s *DAGState) AllStepsTerminal() bool {
 // Returns DAGStatusFailed if any non-optional step is failed or skipped,
 // otherwise DAGStatusDone.
 func (s *DAGState) DeriveFinalStatus() DAGStatus {
+	if s.hasExitHandlers() {
+		return s.exitFinalStatus()
+	}
 	for _, step := range s.Steps {
 		if !step.Optional && (step.Status == StatusFailed || step.Status == StatusSkipped) {
 			return DAGStatusFailed
@@ -554,6 +680,14 @@ func (s *DAGState) Terminal() (DAGStatus, bool) {
 	}
 	if !allTerminal {
 		return DAGStatusRunning, false
+	}
+	if s.hasExitHandlers() {
+		// Final only after the outcome is decided: the exit handlers can't
+		// have run before that.
+		if s.Meta.Status != DAGStatusFinalizing {
+			return DAGStatusRunning, false
+		}
+		return s.exitFinalStatus(), true
 	}
 	if s.Meta.Status == DAGStatusCanceled {
 		return DAGStatusCanceled, true

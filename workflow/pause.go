@@ -83,7 +83,9 @@ func fencePendingSteps(ctx context.Context, store StateStore, dagID string) (boo
 				inFlight = true
 				continue
 			}
-			if snap.Status != StatusPending || snap.Held {
+			if snap.Status != StatusPending || snap.Held || snap.ExitHandler {
+				// Exit handlers are never held: they can't run before the
+				// outcome is decided, and a finalizing DAG can't be paused.
 				continue
 			}
 			rec, rev, err := store.GetStep(ctx, dagID, snap.StepID)

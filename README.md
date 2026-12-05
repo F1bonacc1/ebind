@@ -144,7 +144,8 @@ Key behaviors:
 - `dag.Submit(ctx, wf, workflow.StartPaused())` - submit a DAG paused, every step held, so nothing runs until `Resume` (or `ebctl dag resume`). Unlike `Pause` right after `Submit`, which races the already-enqueued roots, nothing can start in between.
 - `wf.UseSubmitHook(func(ctx, meta workflow.DAGMeta) ([]workflow.SubmitOption, error))` - decide submit options for every DAG in one place, e.g. start DAGs labeled `debug` paused with breakpoints armed, without touching each `Submit` call site. The hook sees the DAG's ID and labels before anything is persisted; its options are added after the caller's; an error fails the `Submit` with nothing stored, and the same DAG can be submitted again.
 - `dag.Submit(ctx, wf, workflow.ExclusiveKey("upgrade/eu-1"))` - at most one active DAG per key, across every node (see below).
-- `workflow.Cancel` - durable cancel (also `ebctl dag cancel`): pending steps flip to canceled immediately; running steps may finish but schedule no follow-on work.
+- `workflow.Cancel` - durable cancel (also `ebctl dag cancel`): pending steps flip to canceled immediately; running steps may finish but schedule no follow-on work. A DAG with exit handlers stays `finalizing` until they have run.
+- `workflow.ExitHandler()` - a "finally" step that runs exactly once after the rest of the DAG ends, however it ended, including after `Cancel` (see below).
 - `workflow.OnTarget("gpu")` and friends - pin steps to specific workers (see below).
 - `workflow.SignalRef("approval")` / `workflow.WaitForSignal(...)` - gate a step on an external event; `workflow.Signal` delivers it with a payload (see below).
 - `workflow.BreakBefore("label")` / `workflow.BreakAfter("label")` - per-step breakpoints (see below).
@@ -171,6 +172,30 @@ meta, err := workflow.LatestForKey(ctx, wf, "upgrade/eu-1") // current or most r
 - Keys are arbitrary non-empty text. A DAG may claim several; a `Submit` that finds any of them held claims none. Add the option from a submit hook to make a workflow type exclusive in one place, or share a key (`exclusive-cluster-op`) across workflow types for "one of these at a time".
 
 See [`examples/22-workflow-exclusive-key`](./examples/22-workflow-exclusive-key).
+
+### Exit handlers - a crash-safe "finally"
+
+Clean-up, compensation, releasing an external lock or notifying another system must happen once when a DAG ends, whether it ended done, failed or canceled. Mark that step `ExitHandler()`; it can take the outcome as an argument:
+
+```go
+d.StepOpts("abort-if-needed", AbortUpgrade,
+    []workflow.StepOption{workflow.ExitHandler()}, workflow.ExitOutcomeRef(), cluster)
+
+func AbortUpgrade(ctx context.Context, out workflow.ExitOutcome, cluster string) error {
+    if out.Status == workflow.DAGStatusDone {
+        return nil
+    }
+    return sendAbort(ctx, cluster) // out.Status is failed or canceled
+}
+```
+
+- **When.** Once every other step is terminal, the scheduler decides the outcome (`done` or `failed`) and moves the DAG to `finalizing`; `Cancel` decides `canceled` instead, cancels the pending steps, and the exit handlers run once the steps that were running have ended. The decision is one CAS on the DAG meta, so a `Cancel` racing the last completion yields exactly one outcome, and a `Cancel` after the decision changes nothing.
+- **Final status.** The outcome, except that a failed exit handler turns `done` into `failed` (not if it is `Optional()`). While exit handlers run, `DAGMeta.Status` is `finalizing` and `DAGMeta.Outcome` holds the outcome. Exclusive keys stay held until the DAG is final.
+- **Crash-safe.** Dispatch uses the same CAS and `Nats-Msg-Id` dedupe as every step, and the sweep repairs a lost decision, dispatch or finalization.
+- **Rules.** A DAG may have several exit handlers; they run in parallel. They get retries, `OnTarget` placement and `BreakBefore` breakpoints, and may take literals, `ExitOutcomeRef()` and `RefOrDefault()` of other steps. `Ref()`, `After`, `AfterAny`, `ColocateWith`, `FollowTargetOf`, signals and `BreakAfter` are rejected at `Submit`, as is any step depending on an exit handler. Steps added from a handler (`FromContext`) cannot be exit handlers, and no step can be added once the DAG is `finalizing`. `Pause` never holds an exit handler and refuses a `finalizing` DAG: use a `BreakBefore` breakpoint to stop before the clean-up.
+- **Upgrade.** Every worker must run this release before you submit a DAG with exit handlers: an older worker's `Cancel` writes `canceled` at once and the exit handlers never run. Older workers never start an exit handler early.
+
+See [`examples/23-workflow-exit-handler`](./examples/23-workflow-exit-handler).
 
 ### Reusable fragments
 

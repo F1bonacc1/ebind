@@ -52,15 +52,17 @@ var (
 	gate3      *gate // long DAG: meta-leader-kill window (held across the node restart)
 	gateCancel *gate // cancel DAG: keeps the root in-flight while Cancel lands
 	gateArm    *gate // runtime-breakpoint DAG: keeps the root running while it is armed
+	gateExit   *gate // exit-handler DAG: holds the last step until the leader kill
 )
 
 func resetGates() {
-	gate1, gate2, gate3, gateCancel, gateArm = newGate(), newGate(), newGate(), newGate(), newGate()
+	gate1, gate2, gate3, gateCancel, gateArm, gateExit = newGate(), newGate(), newGate(), newGate(), newGate(), newGate()
+	resetExitRuns()
 	resetLease()
 }
 
 func releaseAllGates() {
-	for _, g := range []*gate{gate1, gate2, gate3, gateCancel, gateArm, leaseGate} {
+	for _, g := range []*gate{gate1, gate2, gate3, gateCancel, gateArm, gateExit, leaseGate} {
 		if g != nil {
 			g.Release()
 		}
@@ -72,6 +74,33 @@ func eGate2(ctx context.Context, x int) (int, error)      { return gate2.pass(ct
 func eGate3(ctx context.Context, x int) (int, error)      { return gate3.pass(ctx, x) }
 func eGateCancel(ctx context.Context, x int) (int, error) { return gateCancel.pass(ctx, x) }
 func eGateArm(ctx context.Context, x int) (int, error)    { return gateArm.pass(ctx, x) }
+func eGateExit(ctx context.Context, x int) (int, error)   { return gateExit.pass(ctx, x) }
+
+// exitRuns records every run of the exit handler eExitRecord, by DAG ID.
+var exitRuns struct {
+	mu   sync.Mutex
+	runs map[string][]workflow.DAGStatus
+}
+
+func resetExitRuns() {
+	exitRuns.mu.Lock()
+	exitRuns.runs = map[string][]workflow.DAGStatus{}
+	exitRuns.mu.Unlock()
+}
+
+func exitRunsOf(dagID string) []workflow.DAGStatus {
+	exitRuns.mu.Lock()
+	defer exitRuns.mu.Unlock()
+	return append([]workflow.DAGStatus(nil), exitRuns.runs[dagID]...)
+}
+
+// eExitRecord is an exit handler: it records the outcome it received.
+func eExitRecord(_ context.Context, out workflow.ExitOutcome, dagID string) error {
+	exitRuns.mu.Lock()
+	exitRuns.runs[dagID] = append(exitRuns.runs[dagID], out.Status)
+	exitRuns.mu.Unlock()
+	return nil
+}
 
 // Pure arithmetic handlers — every value flowing through Refs is exactly
 // verifiable at the fan-in.
@@ -220,7 +249,7 @@ func registerAll(reg *task.Registry, workerID string) error {
 	}
 	for _, fn := range []any{
 		eAdd3, eDouble, eInc, eSideEffect,
-		eGate1, eGate2, eGate3, eGateCancel, eGateArm,
+		eGate1, eGate2, eGate3, eGateCancel, eGateArm, eGateExit, eExitRecord,
 		eFlakyOnce, eRetryExhaust, eNonRetryable, ePanics, eFailOptional,
 		eWhere, eDynamicParent,
 	} {

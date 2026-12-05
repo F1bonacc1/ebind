@@ -16,8 +16,16 @@ import (
 // record a lagging replica has not applied yet, and the scheduler ignores
 // canceled DAGs, so calling Cancel again is the only repair for a step an
 // earlier call missed. A sweep that cannot finish returns an error, never nil.
+//
+// A DAG with exit handlers (ExitHandler) is not canceled at once: Cancel
+// decides its outcome as canceled (meta DAGStatusFinalizing, Outcome
+// canceled; a paused DAG included), cancels its pending steps except the exit
+// handlers, and returns. The exit handlers run once the steps that were
+// running have ended, and the DAG becomes canceled when they have ended. If
+// the outcome was already decided (done or failed), Cancel changes nothing:
+// the exit handlers run with that outcome.
 func Cancel(ctx context.Context, wf *Workflow, dagID string) error {
-	finished, err := cancelMeta(ctx, wf, dagID)
+	meta, finished, err := cancelMeta(ctx, wf, dagID)
 	if err != nil || finished {
 		return err
 	}
@@ -26,51 +34,74 @@ func Cancel(ctx context.Context, wf *Workflow, dagID string) error {
 		return err
 	}
 	for _, step := range steps {
-		if err := cancelStep(ctx, wf, dagID, step.StepID); err != nil {
+		if step.ExitHandler {
+			continue
+		}
+		if _, err := cancelStep(ctx, wf, dagID, step.StepID); err != nil {
 			return err
 		}
+	}
+	if meta.Status == DAGStatusFinalizing {
+		// Wake the scheduler: when no step is running, no completion event
+		// would ever come to dispatch the exit handlers. The sweep backstops
+		// a lost publish.
+		return publishResumeEvent(ctx, wf, dagID)
 	}
 	return nil
 }
 
-// cancelMeta CAS-writes the DAG meta to canceled. It reports true for a DAG
-// that already ended done or failed, which has nothing left to cancel. An
-// already-canceled DAG reports false: the caller still runs the step sweep.
-func cancelMeta(ctx context.Context, wf *Workflow, dagID string) (bool, error) {
+// cancelMeta CAS-writes the DAG meta to canceled, or, for a DAG with exit
+// handlers, to finalizing with the canceled outcome. It reports true for a
+// DAG with nothing left to cancel: one that already ended done or failed, or
+// whose exit-handler outcome is already decided done or failed. An
+// already-canceled DAG (or one finalizing as canceled) reports false: the
+// caller still runs the step sweep. It returns the meta as written or found.
+func cancelMeta(ctx context.Context, wf *Workflow, dagID string) (DAGMeta, bool, error) {
 	for attempt := 0; attempt < 5; attempt++ {
 		meta, rev, err := wf.Store.GetMeta(ctx, dagID)
 		if err != nil {
-			return false, err
+			return DAGMeta{}, false, err
 		}
 		switch meta.Status {
 		case DAGStatusDone, DAGStatusFailed:
-			return true, nil
+			return meta, true, nil
 		case DAGStatusCanceled:
-			return false, nil
+			return meta, false, nil
+		case DAGStatusFinalizing:
+			// The outcome is decided once. A canceled one still gets the
+			// step sweep (repair); done or failed is left alone.
+			return meta, meta.Outcome != DAGStatusCanceled, nil
 		}
-		// Running, pausing and paused DAGs all transition to canceled.
-		meta.Status = DAGStatusCanceled
+		// Running, pausing and paused DAGs all transition.
+		if len(meta.ExitHandlers) > 0 {
+			meta.Status = DAGStatusFinalizing
+			meta.Outcome = DAGStatusCanceled
+			meta.FinalizingAt = time.Now().UTC()
+			meta.PausedAt = time.Time{}
+		} else {
+			meta.Status = DAGStatusCanceled
+		}
 		if err := wf.Store.PutMeta(ctx, dagID, meta, rev); err != nil {
 			if errors.Is(err, ErrStaleRevision) {
 				continue
 			}
-			return false, err
+			return DAGMeta{}, false, err
 		}
-		return false, nil
+		return meta, false, nil
 	}
-	return false, fmt.Errorf("workflow: cancel %s: %w", dagID, ErrStaleRevision)
+	return DAGMeta{}, false, fmt.Errorf("workflow: cancel %s: %w", dagID, ErrStaleRevision)
 }
 
 // cancelStep CAS-writes one pending step to canceled. Terminal and running
-// steps are left as they are.
-func cancelStep(ctx context.Context, wf *Workflow, dagID, stepID string) error {
+// steps are left as they are. It returns the record as it now is.
+func cancelStep(ctx context.Context, wf *Workflow, dagID, stepID string) (StepRecord, error) {
 	for attempt := 0; attempt < 5; attempt++ {
 		rec, rev, err := wf.Store.GetStep(ctx, dagID, stepID)
 		if err != nil {
-			return err
+			return StepRecord{}, err
 		}
 		if rec.IsTerminal() || rec.Status == StatusRunning {
-			return nil
+			return rec, nil
 		}
 		rec.Status = StatusCanceled
 		rec.FinishedAt = time.Now().UTC()
@@ -78,9 +109,9 @@ func cancelStep(ctx context.Context, wf *Workflow, dagID, stepID string) error {
 			if errors.Is(err, ErrStaleRevision) {
 				continue
 			}
-			return err
+			return StepRecord{}, err
 		}
-		return nil
+		return rec, nil
 	}
-	return fmt.Errorf("workflow: cancel step %s: %w", stepID, ErrStaleRevision)
+	return StepRecord{}, fmt.Errorf("workflow: cancel step %s: %w", stepID, ErrStaleRevision)
 }
