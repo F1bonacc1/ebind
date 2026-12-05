@@ -42,6 +42,7 @@ type submitOptions struct {
 	activeBreakpoints []string
 	armedMatchers     []BPMatcher
 	startPaused       bool
+	exclusiveKeys     []string
 }
 
 // StartPaused submits the DAG in the paused state: meta is written paused and
@@ -434,8 +435,11 @@ func (d *DAG) detectCycles() error {
 // default) fails with ErrDAGTooLarge before anything is written.
 //
 // Run-time decisions are passed as SubmitOptions — e.g.
-// WithActiveBreakpoints arms step breakpoints for this execution, and
-// StartPaused submits it paused so nothing runs until Resume.
+// WithActiveBreakpoints arms step breakpoints for this execution,
+// StartPaused submits it paused so nothing runs until Resume, and
+// ExclusiveKey refuses the Submit (ErrExclusiveKeyHeld) while another DAG
+// that is not terminal holds the key. Exclusive keys are claimed in the
+// same atomic commit as the DAG.
 //
 // Validation runs before anything is persisted: an error recorded while
 // building (an invalid Scope name, ErrInvalidScopeName), every step ID
@@ -522,6 +526,14 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 	if err != nil {
 		return err
 	}
+	keys, err := so.exclusiveKeySet()
+	if err != nil {
+		return err
+	}
+	if limit := wf.maxSubmitBatch(); len(d.steps)+1+len(keys) > limit {
+		return fmt.Errorf("%w: %d steps, the meta and %d exclusive keys exceed the limit of %d records (Workflow.MaxSubmitBatch)",
+			ErrDAGTooLarge, len(d.steps), len(keys), limit)
+	}
 
 	// 4. Claim the *DAG for this call. Re-check: a concurrent Submit of the
 	// same *DAG may have claimed it while the hooks ran. A call that fails
@@ -554,6 +566,7 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		ArmedMatchers: armed,
 		Labels:        labels,
 		SubmitID:      submitID,
+		ExclusiveKeys: keys,
 	}
 	if so.startPaused {
 		meta.Status = DAGStatusPaused
@@ -601,26 +614,44 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		ordered = append(ordered, rec)
 	}
 
-	// 6. Commit: the meta and every step record in one atomic create, so
-	// no scheduler, sweep or reader ever sees part of the DAG.
-	revs, err := wf.Store.CreateDAG(ctx, DAGCreate{Meta: meta, Steps: ordered})
-	if errors.Is(err, ErrStaleRevision) {
-		// The DAG ID is taken. If the holder is this *DAG's own earlier
-		// commit (its reply was lost: ErrSubmitUncertain), it succeeded.
-		if latest, _, gerr := wf.Store.GetMetaLatest(ctx, d.id); gerr == nil && latest.SubmitID == submitID {
-			committed = true
-			if latest.Status == DAGStatusRunning {
-				// Step revisions are unknown here: the scheduler dispatches
-				// the roots (the sweep, if this event is lost).
-				pctx, cancel := postCommitContext(ctx)
-				defer cancel()
-				_ = publishResumeEvent(pctx, wf, d.id)
-			}
-			return nil
+	// 6. Commit: the meta, every step record and every exclusive key claim
+	// in one atomic create, so no scheduler, sweep or reader ever sees part
+	// of the DAG, and a DAG never exists without its keys or the reverse.
+	var revs map[string]uint64
+	for attempt := 1; ; attempt++ {
+		claims, err := claimExclusiveKeys(ctx, wf.Store, d.id, keys, now)
+		if err != nil {
+			return err
 		}
-	}
-	if err != nil {
-		return fmt.Errorf("workflow: create DAG %s: %w", d.id, err)
+		revs, err = wf.Store.CreateDAG(ctx, DAGCreate{Meta: meta, Steps: ordered, Claims: claims})
+		if errors.Is(err, ErrStaleRevision) {
+			// The DAG ID is taken, or a key changed since it was read. If
+			// the DAG is this *DAG's own earlier commit (its reply was
+			// lost: ErrSubmitUncertain), it succeeded.
+			latest, _, gerr := wf.Store.GetMetaLatest(ctx, d.id)
+			if gerr == nil && latest.SubmitID == submitID {
+				committed = true
+				if latest.Status == DAGStatusRunning {
+					// Step revisions are unknown here: the scheduler
+					// dispatches the roots (the sweep, if this event is
+					// lost).
+					pctx, cancel := postCommitContext(ctx)
+					defer cancel()
+					_ = publishResumeEvent(pctx, wf, d.id)
+				}
+				return nil
+			}
+			if errors.Is(gerr, ErrDAGNotFound) && len(claims) > 0 && attempt < maxClaimAttempts {
+				// The ID is free, so a key moved under us: read the keys
+				// again. A racer that now holds one ends this with
+				// ErrExclusiveKeyHeld.
+				continue
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("workflow: create DAG %s: %w", d.id, err)
+		}
+		break
 	}
 	committed = true
 

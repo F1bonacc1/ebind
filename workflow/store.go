@@ -40,12 +40,14 @@ type StateStore interface {
 	// already fenced (see ArmBreakpoints), and for read-modify-write of meta.
 	GetMetaLatest(ctx context.Context, dagID string) (DAGMeta, uint64, error)
 	PutMeta(ctx context.Context, dagID string, meta DAGMeta, expectedRev uint64) error
-	// CreateDAG creates a DAG's meta and all of its step records in one
-	// atomic commit: either every record becomes visible or none does. Every
-	// key must be absent (a deleted key counts as absent); if any exists it
-	// returns ErrStaleRevision and writes nothing. On success it returns the
-	// revision of each created step record, keyed by step ID, so the caller
-	// can CAS-update them without a read-back.
+	// CreateDAG creates a DAG's meta, all of its step records and its
+	// exclusive key claims in one atomic commit: either every record
+	// becomes visible or none does. Every meta and step key must be absent
+	// (a deleted key counts as absent), and every claimed exclusive key must
+	// be at its claim's ExpectedRev; otherwise it returns ErrStaleRevision
+	// and writes nothing. On success it returns the revision of each created
+	// step record, keyed by step ID, so the caller can CAS-update them
+	// without a read-back.
 	//
 	// ErrDAGTooLarge means the records exceed what one atomic commit can
 	// hold. ErrSubmitUncertain means the commit was sent but its outcome is
@@ -85,13 +87,26 @@ type StateStore interface {
 	ListSignals(ctx context.Context, dagID string) ([]SignalRecord, error)
 	// DeleteSignal removes a record; missing keys are not errors.
 	DeleteSignal(ctx context.Context, dagID, name string) error
+
+	// GetExclusiveKey returns an exclusive key's record and revision, or
+	// ErrExclusiveKeyNotFound. It reads from the stream leader (like
+	// GetMetaLatest): Submit decides from it whether a key is free and
+	// claims it at this revision. Revisions are never reused, including
+	// after a delete, so a claim read before a delete cannot overwrite a
+	// claim made after it.
+	GetExclusiveKey(ctx context.Context, key string) (ExclusiveKeyRecord, uint64, error)
+	// DeleteExclusiveKey removes an exclusive key's record if it is at
+	// expectedRev, else returns ErrStaleRevision. A missing key is not an
+	// error.
+	DeleteExclusiveKey(ctx context.Context, key string, expectedRev uint64) error
 }
 
-// DAGCreate is what StateStore.CreateDAG commits: a new DAG's meta and its
-// step records.
+// DAGCreate is what StateStore.CreateDAG commits: a new DAG's meta, its
+// step records and its exclusive key claims.
 type DAGCreate struct {
-	Meta  DAGMeta
-	Steps []StepRecord
+	Meta   DAGMeta
+	Steps  []StepRecord
+	Claims []ExclusiveClaim
 }
 
 // DAGChange is one item of a WatchDAG stream. Exactly one of Meta, Step,

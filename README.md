@@ -17,7 +17,7 @@ Function-first ergonomics (`Register(reg, MyFunc)`, `Enqueue(c, MyFunc, args...)
 - **Single-binary HA.** The `embed` package boots a 3-node JetStream cluster inside your process. One binary per machine, cluster.routes wired automatically.
 - **Function-first API.** Pass your function reference, not a string name and a JSON schema. Reflection introspects the signature; runtime arg-type validation happens before publish.
 - **Typed responses.** `Await[Profile](ctx, fut)` returns a typed value, not `interface{}`.
-- **Durable DAG workflows.** Declare dependencies between steps; state lives in a NATS KV bucket so workflows survive producer restarts. Mandatory/optional steps, per-step retry policies, dynamic step addition from within handlers, step placement across workers, pause/resume/cancel, step breakpoints, and human-in-the-loop signals.
+- **Durable DAG workflows.** Declare dependencies between steps; state lives in a NATS KV bucket so workflows survive producer restarts. Mandatory/optional steps, per-step retry policies, dynamic step addition from within handlers, step placement across workers, pause/resume/cancel, step breakpoints, human-in-the-loop signals, and exclusive keys (at most one active run per key).
 
 ## Install
 
@@ -143,12 +143,34 @@ Key behaviors:
 - `workflow.Pause` / `workflow.Resume` - graceful whole-DAG pause: in-flight steps drain, pending steps are fenced.
 - `dag.Submit(ctx, wf, workflow.StartPaused())` - submit a DAG paused, every step held, so nothing runs until `Resume` (or `ebctl dag resume`). Unlike `Pause` right after `Submit`, which races the already-enqueued roots, nothing can start in between.
 - `wf.UseSubmitHook(func(ctx, meta workflow.DAGMeta) ([]workflow.SubmitOption, error))` - decide submit options for every DAG in one place, e.g. start DAGs labeled `debug` paused with breakpoints armed, without touching each `Submit` call site. The hook sees the DAG's ID and labels before anything is persisted; its options are added after the caller's; an error fails the `Submit` with nothing stored, and the same DAG can be submitted again.
+- `dag.Submit(ctx, wf, workflow.ExclusiveKey("upgrade/eu-1"))` - at most one active DAG per key, across every node (see below).
 - `workflow.Cancel` - durable cancel (also `ebctl dag cancel`): pending steps flip to canceled immediately; running steps may finish but schedule no follow-on work.
 - `workflow.OnTarget("gpu")` and friends - pin steps to specific workers (see below).
 - `workflow.SignalRef("approval")` / `workflow.WaitForSignal(...)` - gate a step on an external event; `workflow.Signal` delivers it with a payload (see below).
 - `workflow.BreakBefore("label")` / `workflow.BreakAfter("label")` - per-step breakpoints (see below).
 - `d.Scope("node-a")` - compose a DAG from reusable sub-graphs (fragments) at build time (see below).
 - Step IDs are checked by `Submit` before anything is stored: `[-/_=.a-zA-Z0-9]`, no leading, trailing or doubled `.`, and not `meta` or ending in `.meta` (`ErrInvalidStepID`).
+
+### Exclusive keys - one active run per key
+
+Some workflows must never run twice at once: an upgrade of the same cluster, a provisioning run, a data import. Pass `ExclusiveKey` to `Submit`:
+
+```go
+err := dag.Submit(ctx, wf, workflow.ExclusiveKey("upgrade/eu-1"))
+var held *workflow.ExclusiveKeyHeldError // errors.Is(err, workflow.ErrExclusiveKeyHeld)
+if errors.As(err, &held) {
+    log.Printf("upgrade already running: %s (%s)", held.DAGID, held.Status)
+}
+
+meta, err := workflow.LatestForKey(ctx, wf, "upgrade/eu-1") // current or most recent run
+```
+
+- **Atomic.** The key is claimed in the same atomic commit that creates the DAG (a CAS on a key record in the workflow bucket), so a DAG and its claim exist together or not at all, and of several concurrent `Submit`s exactly one wins, on any node.
+- **Held while active.** A `Submit` fails with `ErrExclusiveKeyHeld`, naming the holder, while the key's DAG is running, pausing or paused (`StartPaused` included). It takes the key over once that DAG is done, failed or canceled, or no longer exists. Nothing is stored on refusal: the same `*DAG` can be submitted again later.
+- **`LatestForKey`** returns the run holding the key, or the last one that did: the key keeps pointing to its last DAG. `DeleteDAG` of that DAG removes the key record.
+- Keys are arbitrary non-empty text. A DAG may claim several; a `Submit` that finds any of them held claims none. Add the option from a submit hook to make a workflow type exclusive in one place, or share a key (`exclusive-cluster-op`) across workflow types for "one of these at a time".
+
+See [`examples/22-workflow-exclusive-key`](./examples/22-workflow-exclusive-key).
 
 ### Reusable fragments
 
@@ -421,7 +443,7 @@ cmd/ebctl/    operator CLI: inspect DAGs/steps/results, DLQ, streams
 
 ## Examples
 
-[`examples/`](./examples) holds 21 self-contained runnable programs, each starting its own embedded NATS - from basic enqueue/await through retries, middleware, and cluster HA to every workflow feature (fan-out, optional steps, dynamic steps, temporal deps, placement, cancel, pause/resume, breakpoints, breakpoint matchers and runtime arming, submit hooks, label queries, signals, reusable fragments). Start with the [index](./examples/README.md).
+[`examples/`](./examples) holds 22 self-contained runnable programs, each starting its own embedded NATS - from basic enqueue/await through retries, middleware, and cluster HA to every workflow feature (fan-out, optional steps, dynamic steps, temporal deps, placement, cancel, pause/resume, breakpoints, breakpoint matchers and runtime arming, submit hooks, label queries, signals, reusable fragments, exclusive keys). Start with the [index](./examples/README.md).
 
 ## Development
 

@@ -15,6 +15,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/f1bonacc1/ebind/embed"
 	"github.com/f1bonacc1/ebind/task"
 	"github.com/f1bonacc1/ebind/workflow"
 )
@@ -24,6 +25,27 @@ import (
 type countEnq struct{ n atomic.Int64 }
 
 func (e *countEnq) Enqueue(context.Context, task.Task) error { e.n.Add(1); return nil }
+
+// kvStreamLeader returns the index of the node leading the workflow KV
+// bucket's stream, or 0 if it cannot tell.
+func kvStreamLeader(c *embed.Cluster, js jetstream.JetStream) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := js.Stream(ctx, "KV_ebind-dags")
+	if err != nil {
+		return 0
+	}
+	info, err := s.Info(ctx)
+	if err != nil || info.Cluster == nil {
+		return 0
+	}
+	for i, n := range c.Nodes {
+		if n.Server().Name() == info.Cluster.Leader {
+			return i
+		}
+	}
+	return 0
+}
 
 // TestAtomicSubmitSurvivesLeaderKill submits large DAGs (900 steps, one
 // atomic batch each) while the KV stream leader is killed and restarted.
@@ -53,25 +75,6 @@ func TestAtomicSubmitSurvivesLeaderKill(t *testing.T) {
 		return err
 	})
 	wf := workflow.NewWorkflow(store, workflow.NewMemBus(), &countEnq{})
-
-	kvLeader := func() int {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		s, err := js.Stream(ctx, "KV_ebind-dags")
-		if err != nil {
-			return -1
-		}
-		info, err := s.Info(ctx)
-		if err != nil || info.Cluster == nil {
-			return -1
-		}
-		for i, n := range c.Nodes {
-			if n.Server().Name() == info.Cluster.Leader {
-				return i
-			}
-		}
-		return -1
-	}
 
 	const steps, submitters, perSubmitter = 900, 4, 12
 	var (
@@ -130,10 +133,7 @@ func TestAtomicSubmitSurvivesLeaderKill(t *testing.T) {
 	}
 
 	<-killAt
-	victim := kvLeader()
-	if victim < 0 {
-		victim = 0
-	}
+	victim := kvStreamLeader(c, js)
 	t.Logf("killing KV stream leader, node %d", victim)
 	c.ShutdownNode(victim)
 	time.Sleep(2 * time.Second)
