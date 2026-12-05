@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // MemBus is an in-memory EventBus for tests. It fans out each published event
@@ -35,6 +36,7 @@ func (b *MemBus) Publish(_ context.Context, subject string, data []byte) error {
 	// Attach no-op Ack/Nak for tests.
 	ev.Ack = func() error { return nil }
 	ev.Nak = func() error { return nil }
+	ev.PublishedAt = time.Now()
 
 	b.mu.Lock()
 	subs := make([]*memSub, 0, len(b.subs))

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 // EventKind distinguishes the scheduler-relevant event types.
@@ -49,6 +50,11 @@ type Event struct {
 	// on every delivered event. Nak redelivers after the implementation-specific delay.
 	Ack func() error `json:"-"`
 	Nak func() error `json:"-"`
+	// PublishedAt is when the bus stored the event (the JetStream message
+	// timestamp). Not on the wire: the bus sets it on delivery. Zero means
+	// unknown. The scheduler uses it to bound redelivery of an event whose
+	// handling keeps failing (Workflow.EventRetryWindow).
+	PublishedAt time.Time `json:"-"`
 }
 
 // Subscription is returned by EventBus.Subscribe and is stopped via Stop().
