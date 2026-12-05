@@ -46,11 +46,13 @@ var (
 )
 
 // batchMsg is one KV write of an atomic batch. expect is the key's expected
-// last revision: 0 for a key with no message at all.
+// last revision: 0 for a key with no message at all. anyRev drops the check:
+// the message is a plain put, whatever the key holds.
 type batchMsg struct {
 	key    string
 	data   []byte
 	expect uint64
+	anyRev bool
 }
 
 // batchAck is the reply to a batch's first message (empty on success) and to
@@ -81,11 +83,9 @@ func (s *NatsStore) CreateDAG(ctx context.Context, c DAGCreate) (map[string]uint
 		msgs = append(msgs, batchMsg{key: stepKey(dagID, rec.StepID), data: data})
 	}
 
-	start := time.Now()
-	backoff := 5 * time.Millisecond
 	resolved := false
 	for {
-		first, err := s.publishAtomic(ctx, msgs)
+		first, err := s.publishAtomicRetry(ctx, msgs)
 		switch {
 		case err == nil:
 			revs := make(map[string]uint64, len(c.Steps))
@@ -108,15 +108,48 @@ func (s *NatsStore) CreateDAG(ctx context.Context, c DAGCreate) (map[string]uint
 			}
 			resolved = true
 			continue
+		default:
+			return nil, err
+		}
+	}
+}
+
+// CompleteStep implements StateStore with one atomic batch of two messages:
+// the step record, CAS'd on expectedRev, then the result as a plain put. The
+// server stores both or neither, so the window where a step was done without
+// its result (#52) is gone. The step is the batch's first message, so its
+// new revision is the first sequence of the commit.
+func (s *NatsStore) CompleteStep(ctx context.Context, dagID, stepID string, rec StepRecord, expectedRev uint64, result []byte) (uint64, error) {
+	if expectedRev == 0 {
+		return 0, ErrStaleRevision // CompleteStep never creates a step
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return 0, err
+	}
+	return s.publishAtomicRetry(ctx, []batchMsg{
+		{key: stepKey(dagID, stepID), data: data, expect: expectedRev},
+		{key: resultKey(dagID, stepID), data: result, anyRev: true},
+	})
+}
+
+// publishAtomicRetry is publishAtomic, retrying the transient rejections: a
+// full in-flight table (for batchBusyRetryFor) and a disabled atomic flag
+// (for atomicDisabledRetryFor). Each rejection means nothing was stored.
+func (s *NatsStore) publishAtomicRetry(ctx context.Context, msgs []batchMsg) (uint64, error) {
+	start := time.Now()
+	backoff := 5 * time.Millisecond
+	for {
+		first, err := s.publishAtomic(ctx, msgs)
+		switch {
 		case errors.Is(err, errBatchBusy) && time.Since(start) < batchBusyRetryFor,
 			errors.Is(err, ErrAtomicPublishDisabled) && time.Since(start) < atomicDisabledRetryFor:
 			if serr := sleepCtx(ctx, backoff+rand.N(backoff)); serr != nil {
-				return nil, serr
+				return 0, serr
 			}
 			backoff = min(2*backoff, 250*time.Millisecond)
-			continue
 		default:
-			return nil, err
+			return first, err
 		}
 	}
 }
@@ -157,7 +190,9 @@ func (s *NatsStore) publishAtomic(ctx context.Context, msgs []batchMsg) (uint64,
 		nm.Data = m.data
 		nm.Header.Set(hdrBatchID, id)
 		nm.Header.Set(hdrBatchSeq, strconv.Itoa(i+1))
-		nm.Header.Set(hdrExpLastSubjSeq, strconv.FormatUint(m.expect, 10))
+		if !m.anyRev {
+			nm.Header.Set(hdrExpLastSubjSeq, strconv.FormatUint(m.expect, 10))
+		}
 
 		if i == len(msgs)-1 {
 			if err := ctx.Err(); err != nil {

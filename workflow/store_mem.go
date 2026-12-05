@@ -119,6 +119,33 @@ func (s *MemStore) GetResult(_ context.Context, dagID, stepID string) ([]byte, e
 
 func (s *MemStore) PutResult(_ context.Context, dagID, stepID string, data []byte) error {
 	s.mu.Lock()
+	waiters := s.putResultLocked(dagID, stepID, data)
+	s.mu.Unlock()
+	notifyResultWaiters(waiters, data)
+	return nil
+}
+
+// CompleteStep implements StateStore: the step CAS and the result write
+// happen under one lock hold, so no reader sees one without the other.
+func (s *MemStore) CompleteStep(_ context.Context, dagID, stepID string, rec StepRecord, expectedRev uint64, result []byte) (uint64, error) {
+	s.mu.Lock()
+	existing, exists := s.steps[dagID][stepID]
+	if expectedRev == 0 || !exists || existing.rev != expectedRev {
+		s.mu.Unlock()
+		return 0, ErrStaleRevision
+	}
+	newRev := existing.rev + 1
+	s.steps[dagID][stepID] = memEntry{rec: rec, rev: newRev}
+	s.notifyLocked(dagID, DAGChange{Step: &rec})
+	waiters := s.putResultLocked(dagID, stepID, result)
+	s.mu.Unlock()
+	notifyResultWaiters(waiters, result)
+	return newRev, nil
+}
+
+// putResultLocked stores a result and detaches the WatchResult waiters for
+// it; the caller notifies them after unlocking. Requires s.mu.
+func (s *MemStore) putResultLocked(dagID, stepID string, data []byte) []chan []byte {
 	bucket, ok := s.results[dagID]
 	if !ok {
 		bucket = map[string][]byte{}
@@ -128,7 +155,10 @@ func (s *MemStore) PutResult(_ context.Context, dagID, stepID string, data []byt
 	key := dagID + "/" + stepID
 	waiters := s.watches[key]
 	delete(s.watches, key)
-	s.mu.Unlock()
+	return waiters
+}
+
+func notifyResultWaiters(waiters []chan []byte, data []byte) {
 	for _, ch := range waiters {
 		select {
 		case ch <- append([]byte(nil), data...):
@@ -136,7 +166,6 @@ func (s *MemStore) PutResult(_ context.Context, dagID, stepID string, data []byt
 		}
 		close(ch)
 	}
-	return nil
 }
 
 func (s *MemStore) GetMeta(_ context.Context, dagID string) (DAGMeta, uint64, error) {

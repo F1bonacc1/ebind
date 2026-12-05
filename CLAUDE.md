@@ -90,10 +90,10 @@ workflow/
   errors.go              ErrStepFailed, ErrStepSkipped sentinels
   ref.go                 Ref type + ResolveArgs (pure substitution)
   state.go               DAGState + MarkDone/MarkFailed/MarkSkipped (pure)
-  store.go               StateStore interface (GetMetaLatest: leader read; CreateDAG: atomic DAG create) + DAGChange (WatchDAG stream item)
+  store.go               StateStore interface (GetMetaLatest: leader read; CreateDAG: atomic DAG create; CompleteStep: atomic step+result) + DAGChange (WatchDAG stream item)
   store_mem.go           In-memory impl (tests + exported for external use)
   store_nats.go          JetStream KV impl
-  store_nats_batch.go    CreateDAG as one atomic batch; kvStreamConfig + openOrCreateBucket (create with allow_atomic)
+  store_nats_batch.go    CreateDAG and CompleteStep as atomic batches (publishAtomicRetry); kvStreamConfig + openOrCreateBucket (create with allow_atomic)
   events.go              EventBus interface + Event types
   events_mem.go          Channel-based impl for tests
   events_nats.go         JetStream events impl
@@ -110,7 +110,7 @@ workflow/
   wait_breakpoint.go     WaitForBreakpoint: fold a WatchDAG stream, return the first matching stop
   matcher.go             BPMatcher (position × step|fn|label pattern, path.Match globs) + Key/Validate/Matches (pure); gate use in state.go bpArmed
   signal.go              external signals: Signal (deliver), ComputeSignals/ListSignalInfo (observability)
-  hook.go                workflow.StepHook (implements worker.StepHook); persists error_kind+message on failure
+  hook.go                workflow.StepHook (implements worker.StepHook); done = status+result in one commit; persists error_kind+message on failure
   context.go             FromContext — dynamic step addition
   await.go               Await[T] via KV WatchResult + DAGInfo
   query.go               ListDAGsByLabels + MatchesLabels — query history by immutable label
@@ -147,10 +147,12 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/signal_test.go` (pure gate/ResolveArgs tests + fakes-driven Signal/scheduler tests)
   - `workflow/scope_test.go` (scope prefixing/nesting, scope option order, scope-name and step-ID validation, nothing persisted on rejection)
   - `workflow/submit_atomic_test.go` (create failure, lost commit reply + retry, ctx canceled before/after commit, root enqueue failure, size limit)
+  - `workflow/step_result_test.go` (a done step always has its result: failed result write leaves the step not done, duplicate success keeps the first result, replay repairs a missing result, stale commit retries)
   - `workflow/terminal_guard_test.go` (late/contradictory completion reports leave terminal steps and final DAGs unchanged; finalize from stored steps; sweep finalizes a lost last completion; event Nak/Ack settlement)
 - **Integration** — real in-process NATS via `embed.StartNode`:
   - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
+  - `workflow/store_complete_test.go` (CompleteStep contract on Mem + Nats: commits both, stale writes neither, never creates, empty result, wakes WatchResult)
   - `workflow/events_nats_settle_test.go` (NatsBus: a Nak'ed event is redelivered, every delivery carries the original `PublishedAt`)
   - `worker/heartbeat_test.go` (lease: long handler, dead worker, frozen connection via `testutil.Proxy`, Nak delay, drain, claim-durable AckWait)
 - **Cluster integration** — 3-node in-process cluster:
@@ -431,6 +433,27 @@ sees part of a DAG. Invariants:
 ### KV reads are direct-get — no read-your-writes
 NATS JetStream KV `Get` is a *direct get*: hardcoded `AllowDirect: true` on the bucket stream, served by any in-sync replica via a queue group, not just the leader. A `Create`/`Update` commits at quorum (leader + 1 of 2 followers); the third replica applies a beat later. So a `Get` issued immediately after a write can be answered by a lagging replica and return a stale value — including `ErrKeyNotFound`/`ErrStepNotFound` for a key that definitely exists. The window is widest right after a node restart (the rejoined replica is back in the direct-get pool but a hair behind). **Never read-back-after-write to recover a revision** — `StateStore.PutStep`/`PutMeta` should return the new revision (as `kv.Create`/`kv.Update` do) and callers CAS from it directly. When a decision needs the latest meta (runtime
 breakpoints), use `GetMetaLatest`, a leader read. Writes/CAS are strongly consistent (leader-served, quorum); only this relaxed read path needs care. See `workflow/dag.go::Submit` and the `Step_PutReturnsUsableRevision` store contract.
+
+### A done step always has its result; the result never changes
+`OnStepDone` commits the step record (`done`) and the result with one
+`StateStore.CompleteStep`: on NatsStore an atomic batch of two messages, the
+step CAS'd on its revision and the result a plain put (`batchMsg.anyRev`).
+Before the #52 fix they were two writes, status first: a crash or a failed
+result write between them left a `done` step with no result, and
+`snapshotUpstream` then failed for the whole DAG. Invariants:
+- **Never write a step's `done` status without its result** in the same
+  commit. `PutResult` alone is only for repair.
+- **A duplicate success keeps the stored result**: dependents may already have
+  read it. The replay only repairs a missing result (a step completed by a
+  worker older than this fix, which crashed between its two writes). That
+  check is a direct-get `GetResult`, so right after another worker's commit it
+  can miss the result and overwrite it with the duplicate's: rare, and only
+  ever one successful result for another.
+- **CompleteStep never creates a step** (expectedRev 0 is refused) and a lost
+  CAS writes neither record.
+- A lost commit reply is `ErrSubmitUncertain`: the hook errors, the worker
+  Naks, and the redelivery finds the step done (replay) or still running
+  (commits again).
 
 ### Failed-step error message persistence
 On terminal failure the worker's `StepHook.OnStepFailed` writes both `error_kind` and `error_message` (the handler's `err.Error()`) into the step record, and carries them on the completion event so the scheduler's in-memory `MarkFailed` stays consistent. The message is truncated to `Workflow.MaxStepErrorBytes` (default `DefaultMaxStepErrorBytes` = 4096; **negative ⇒ store kind only**, the compliance opt-out). The step record is the durable, DAG-lifetime source for *why* a step failed (`ebctl dag step get`); the full untruncated `TaskError` also lives in `EBIND_DLQ` (7d) and `EBIND_RESP` (short). The hook persists the record *before* the DLQ publish, so a step showing `failed` always has its error available. Only terminal failures are recorded — mid-retry attempts write nothing (use `worker.Log` middleware to capture interim errors).
