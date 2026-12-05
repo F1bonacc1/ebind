@@ -20,6 +20,16 @@ type StateStore interface {
 
 	GetResult(ctx context.Context, dagID, stepID string) ([]byte, error)
 	PutResult(ctx context.Context, dagID, stepID string, data []byte) error
+	// CompleteStep writes a step record and the step's result in one atomic
+	// commit: both become visible or neither does, so no reader ever sees a
+	// done step without its result. The step write is a CAS: expectedRev
+	// must be the record's current revision (CompleteStep never creates a
+	// step), else it returns ErrStaleRevision and writes nothing. The result
+	// is written unconditionally. Returns the step record's new revision.
+	//
+	// ErrSubmitUncertain means the commit was sent but its outcome is
+	// unknown (the reply was lost): both records may or may not exist.
+	CompleteStep(ctx context.Context, dagID, stepID string, rec StepRecord, expectedRev uint64, result []byte) (uint64, error)
 
 	GetMeta(ctx context.Context, dagID string) (DAGMeta, uint64, error)
 	// GetMetaLatest is GetMeta with read-your-writes: it never returns a
