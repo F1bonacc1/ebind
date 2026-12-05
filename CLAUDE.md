@@ -155,6 +155,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
   - `workflow/store_complete_test.go` (CompleteStep contract on Mem + Nats: commits both, stale writes neither, never creates, empty result, wakes WatchResult)
   - `workflow/events_nats_settle_test.go` (NatsBus: a Nak'ed event is redelivered, every delivery carries the original `PublishedAt`)
+  - `worker/maxdeliver_test.go` (worker-enforced MaxDeliver: policy above the cap, unlimited policy, completion write failing at the cap, undecided deliveries past the cap end the task without running it, durables unlimited)
   - `worker/heartbeat_test.go` (lease: long handler, dead worker, frozen connection via `testutil.Proxy`, Nak delay, drain, claim-durable AckWait)
 - **Cluster integration** — 3-node in-process cluster:
   - `embed/cluster_test.go`
@@ -179,8 +180,30 @@ make cover             # HTML coverage
 ### Task envelope is immutable across redeliveries
 `task.Task.Attempt` is NOT persisted into the envelope. The worker derives the true attempt count from `msg.Metadata().NumDelivered`. Never trust `t.Attempt` as a "set by the producer" value — it's set by the worker on ingestion.
 
-### Consumer MaxDeliver vs task-level MaximumAttempts
-`worker.Options.MaxDeliver` defaults to -1 (unlimited at the NATS layer), so the worker's RetryPolicy is authoritative: per-task `RetryPolicy.MaximumAttempts` (or `Options.DefaultRetryPolicy`, default 5 attempts) decides when a task terminates (Term + DLQ). Setting a positive `MaxDeliver` adds an infrastructure-level cap that overrides an over-generous RetryPolicy — the consumer stops redelivering regardless of what the policy wants.
+### MaxDeliver is a worker-enforced cap; consumers are always unlimited
+`worker.Options.MaxDeliver` defaults to -1 (no cap), so the RetryPolicy is
+authoritative: per-task `RetryPolicy.MaximumAttempts` (or
+`Options.DefaultRetryPolicy`, default 5 attempts) decides when a task
+terminates (Term + DLQ). A positive `MaxDeliver` is an outer bound on
+attempts that overrides an over-generous policy, and **the worker enforces
+it, never NATS**: both the general and the claim durables are created with
+`MaxDeliver: -1` (`configDrifted` moves an older finite durable to -1).
+- `shouldRetry` returns false at `Attempt >= MaxDeliver`: a retryable failure
+  at the cap's delivery is terminal, with the handler's own error kind.
+- A delivery with `NumDelivered > MaxDeliver` (`failBeforeDispatch`) ends the
+  task as failed with `task.ErrKindMaxDeliveries` without running the
+  handler. That catches the deliveries no worker decided: a crash or a lost
+  lease (AckWait expiry), a Nak after a failed completion write, a
+  wrong-target Nak. Every delivery counts toward the cap.
+
+Why (#54): with a consumer-level MaxDeliver, JetStream stops delivering after
+the cap whatever the outcome. On the WorkQueue stream the unacked message then
+stays until `TaskMaxAge`, invisible (the consumer shows nothing pending), no
+failure is recorded, and its DAG step stays `running` forever. Raising the
+consumer's MaxDeliver later does **not** release such a message (verified).
+Never pass `Options.MaxDeliver` to a consumer config again. Rolling upgrade:
+older workers reset the durable to their finite MaxDeliver on start, so the
+strand stays possible until every worker runs this release.
 
 ### Workers pull only into a free slot
 JetStream starts a message's AckWait clock the moment it delivers it, so the

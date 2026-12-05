@@ -56,8 +56,9 @@ func main() {
 	w, err := worker.New(nc, reg, worker.Options{
 		Concurrency: 1,
 		AckWait:     time.Second,
-		// MaxDeliver is the outer bound from NATS. The per-task RetryPolicy can be
-		// tighter but not higher. Give it headroom so the policy is the actual cap.
+		// MaxDeliver is an outer bound on attempts, enforced by the worker. The
+		// per-task RetryPolicy can be tighter but not higher. Give it headroom so
+		// the policy is the actual cap.
 		MaxDeliver: 10,
 		Backoff: []time.Duration{
 			50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond,

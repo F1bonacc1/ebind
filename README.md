@@ -374,12 +374,12 @@ See [CLAUDE.md](./CLAUDE.md) for the full architectural walk-through.
 
 | Concern | Handled by |
 |---|---|
-| At-least-once delivery | JetStream `AckExplicitPolicy` + `MaxDeliver` |
+| At-least-once delivery | JetStream `AckExplicitPolicy`, unlimited redelivery; the worker ends every task |
 | Exactly-one enqueue on retries | JetStream `Nats-Msg-Id` dedupe with 5-min window |
 | State consistency | NATS KV `Update(key, val, expectedRev)` CAS |
 | All-or-nothing `Submit` | Meta and every step record commit in one JetStream atomic batch: nil means the whole DAG exists, an error means none of it does (`ErrSubmitUncertain`: retry the same `*DAG`, which converges). Up to 999 steps per DAG (`ErrDAGTooLarge`, `Workflow.MaxSubmitBatch`); needs nats-server 2.12+ |
 | Handler panics | `worker.Recover` middleware → `TaskError{Kind: "panic"}` |
-| Retry control | `task.RetryPolicy` on envelope (per-task), `worker.Options.DefaultRetryPolicy` fallback, optional `MaxDeliver` hard cap |
+| Retry control | `task.RetryPolicy` on envelope (per-task), `worker.Options.DefaultRetryPolicy` fallback, optional `MaxDeliver` hard cap (worker-enforced) |
 | Non-retryable errors | `RetryPolicy.NonRetryableErrorKinds` OR `TaskError{Retryable: false}` |
 | Dead-lettering | `dlq.Publish` auto-called on final failure → `EBIND_DLQ` stream |
 | Failure visibility | Failed step record carries `error_kind` + `error_msg` (durable in KV, via `ebctl dag step get`); full `TaskError` in `EBIND_DLQ`; cap with `Workflow.MaxStepErrorBytes` |

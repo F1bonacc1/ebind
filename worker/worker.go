@@ -53,11 +53,20 @@ type Options struct {
 	// Logger receives heartbeat failures and lost leases. Default
 	// slog.Default().
 	Logger *slog.Logger
-	// MaxDeliver bounds how many times NATS will redeliver a message before
-	// giving up. Default is -1 (unlimited at the NATS layer) so that the
-	// worker's RetryPolicy is authoritative: the handler decides when to
-	// terminate (Term + DLQ). Set a positive value only if you want an
-	// infrastructure-level cap that can override an over-generous RetryPolicy.
+	// MaxDeliver caps how many deliveries a task gets, whatever its
+	// RetryPolicy allows. Default -1: no cap, the RetryPolicy alone decides
+	// when a task ends (Term + DLQ). A positive value is an outer bound that
+	// overrides an over-generous policy (or MaximumAttempts 0).
+	//
+	// The worker enforces it, not NATS: the consumers are always created
+	// with an unlimited MaxDeliver. At delivery MaxDeliver a retryable
+	// failure is terminal. A delivery past MaxDeliver (the earlier ones ended
+	// with no decision: a crash, a lost lease, a failed completion write)
+	// ends the task as failed with task.ErrKindMaxDeliveries without running
+	// the handler. Before #54 the cap was the consumer's: JetStream then
+	// stopped delivering the task with no failure recorded, and its DAG step
+	// stayed running forever. Every delivery counts, Naks for a wrong target
+	// included.
 	MaxDeliver    int
 	Backoff       []time.Duration
 	ShutdownGrace time.Duration // default 30s
@@ -94,10 +103,6 @@ func (o *Options) setDefaults() {
 	}
 	if len(o.Backoff) == 0 {
 		o.Backoff = []time.Duration{time.Second, 5 * time.Second, 15 * time.Second, time.Minute, 5 * time.Minute}
-	}
-	// NATS rejects configs where len(BackOff) > MaxDeliver when MaxDeliver is finite.
-	if o.MaxDeliver > 0 && len(o.Backoff) > o.MaxDeliver {
-		o.Backoff = o.Backoff[:o.MaxDeliver]
 	}
 	if o.ShutdownGrace == 0 {
 		o.ShutdownGrace = 30 * time.Second
@@ -184,7 +189,9 @@ func (w *Worker) Run(ctx context.Context) error {
 		FilterSubject: stream.TaskSubjectPrefix + ">",
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		AckWait:       w.opts.AckWait,
-		MaxDeliver:    w.opts.MaxDeliver,
+		// Unlimited: the worker enforces Options.MaxDeliver (see there), so
+		// every delivery past the cap reaches a worker that ends the task.
+		MaxDeliver: -1,
 		// Deliberately NOT passing BackOff: in NATS 2.10+ BackOff[0] overrides
 		// AckWait for the first delivery, so a short Backoff would silently
 		// shrink the handler's effective ack window. All retry timing is
@@ -288,7 +295,7 @@ func (w *Worker) subscribeClaim(ctx context.Context, ts jetstream.Stream, claim 
 		FilterSubject: stream.TargetedTaskFilter(claim),
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		AckWait:       w.opts.AckWait,
-		MaxDeliver:    w.opts.MaxDeliver,
+		MaxDeliver:    -1, // the worker enforces Options.MaxDeliver
 		// BackOff intentionally omitted — see comment on generalCons.
 	}
 	// Prefer fetching an existing durable: calling CreateOrUpdate with identical
@@ -451,23 +458,23 @@ func (w *Worker) handle(ctx, leaseCtx context.Context, msg jetstream.Msg) {
 	ls := w.startLease(leaseCtx, msg, &t, received, func() { cancelHandler(ErrLeaseLost) })
 	defer ls.stop()
 
+	// Past the attempt cap: every earlier delivery ended without ending the
+	// task (a crash, a lost lease, a failed completion write). End it now,
+	// without running the handler again.
+	if w.opts.MaxDeliver > 0 && t.Attempt > w.opts.MaxDeliver {
+		w.failBeforeDispatch(ctx, ls, &t, &resp, &task.TaskError{
+			Kind:      task.ErrKindMaxDeliveries,
+			Message:   fmt.Sprintf("delivery %d exceeds MaxDeliver %d", t.Attempt, w.opts.MaxDeliver),
+			Retryable: false,
+		})
+		return
+	}
+
 	if !t.Deadline.IsZero() {
 		if time.Now().After(t.Deadline) {
-			te := &task.TaskError{Kind: task.ErrKindDeadline, Message: "deadline exceeded before dispatch", Retryable: false}
-			resp.Error = te
-			resp.CompletedAt = time.Now().UTC()
-			// Same order as the terminal-failure path below: persist the
-			// failure first, and redeliver if that fails. Terminating after a
-			// failed hook would strand the step in "running" forever.
-			if w.opts.StepHook != nil {
-				if hookErr := w.opts.StepHook.OnStepFailed(ctx, &t, te); hookErr != nil {
-					_ = ls.NakWithDelay(w.delayFor(&t))
-					return
-				}
-			}
-			w.publishResponse(ctx, &t, &resp)
-			w.publishDLQ(ctx, &t, te)
-			_ = ls.Term()
+			w.failBeforeDispatch(ctx, ls, &t, &resp, &task.TaskError{
+				Kind: task.ErrKindDeadline, Message: "deadline exceeded before dispatch", Retryable: false,
+			})
 			return
 		}
 		var cancel context.CancelFunc
@@ -529,10 +536,33 @@ func (w *Worker) handle(ctx, leaseCtx context.Context, msg jetstream.Msg) {
 	_ = ls.Ack()
 }
 
+// failBeforeDispatch ends a delivery as a terminal failure without running the
+// handler. Same order as the terminal-failure path in handle: persist the
+// failure first, and redeliver if that fails. Terminating after a failed hook
+// would strand the step in "running" forever.
+func (w *Worker) failBeforeDispatch(ctx context.Context, ls *lease, t *task.Task, resp *task.Response, te *task.TaskError) {
+	resp.Error = te
+	resp.CompletedAt = time.Now().UTC()
+	if w.opts.StepHook != nil {
+		if hookErr := w.opts.StepHook.OnStepFailed(ctx, t, te); hookErr != nil {
+			_ = ls.NakWithDelay(w.delayFor(t))
+			return
+		}
+	}
+	w.publishResponse(ctx, t, resp)
+	w.publishDLQ(ctx, t, te)
+	_ = ls.Term()
+}
+
 // shouldRetry asks the effective policy (task-level > DefaultRetryPolicy Option >
 // legacy Backoff/MaxDeliver fallback > task.DefaultRetryPolicy) whether to retry.
 // With MaxDeliver=-1 (default), NATS will redeliver forever unless this returns false.
 func (w *Worker) shouldRetry(t *task.Task, te *task.TaskError) bool {
+	// MaxDeliver is an outer bound on every policy: the cap's delivery is
+	// the last one.
+	if w.opts.MaxDeliver > 0 && t.Attempt >= w.opts.MaxDeliver {
+		return false
+	}
 	if t.RetryPolicy != nil {
 		return t.RetryPolicy.ShouldRetry(te, t.Attempt)
 	}
