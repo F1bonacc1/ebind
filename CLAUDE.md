@@ -147,9 +147,11 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/signal_test.go` (pure gate/ResolveArgs tests + fakes-driven Signal/scheduler tests)
   - `workflow/scope_test.go` (scope prefixing/nesting, scope option order, scope-name and step-ID validation, nothing persisted on rejection)
   - `workflow/submit_atomic_test.go` (create failure, lost commit reply + retry, ctx canceled before/after commit, root enqueue failure, size limit)
+  - `workflow/terminal_guard_test.go` (late/contradictory completion reports leave terminal steps and final DAGs unchanged; finalize from stored steps; sweep finalizes a lost last completion; event Nak/Ack settlement)
 - **Integration** — real in-process NATS via `embed.StartNode`:
   - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
+  - `workflow/events_nats_settle_test.go` (NatsBus: a Nak'ed event is redelivered, every delivery carries the original `PublishedAt`)
   - `worker/heartbeat_test.go` (lease: long handler, dead worker, frozen connection via `testutil.Proxy`, Nak delay, drain, claim-durable AckWait)
 - **Cluster integration** — 3-node in-process cluster:
   - `embed/cluster_test.go`
@@ -234,7 +236,38 @@ JetStream dedupe uses `Nats-Msg-Id`. For ad-hoc `client.Enqueue`, the ID is the 
 Within one scheduler instance, `mu` serializes event handling. Across instances, JetStream's durable consumer gives one delivery per event. The `LeaderElector` adds a third guard (non-leaders Nak) but is not required for correctness — KV CAS + dedupe suffice.
 
 ### Sweep on leader acquisition
-When `IsLeader()` flips false→true, the scheduler sweeps all running DAGs and re-enqueues any stranded ready steps. Edge-triggered, not level-triggered. Defaults: 5s poll, 60s sweep timeout. Overlap-guarded.
+When `IsLeader()` flips false→true, the scheduler sweeps all running DAGs and re-enqueues any stranded ready steps; it repeats every `SweepInterval` (60s) while leadership is held. In a running DAG it also finalizes the meta when every step is terminal (`maybeFinalize`): the repair for a lost last completion event. Defaults: 5s poll, 60s sweep timeout. Overlap-guarded.
+
+### Terminal is final; a completion event is a wake-up, not the truth
+A terminal step record (done, failed, skipped, canceled) and a final DAG meta
+(done, failed, canceled) never change. Duplicate deliveries are normal, so a
+late report that contradicts a stored outcome (a duplicate of a done step that
+fails, #51) must change nothing. Enforced at every layer, each one enough on
+its own:
+- **Hook**: `casUpdateStatus` returns the status the record holds. A report
+  that contradicts a stored terminal status publishes no event (and
+  `OnStepDone` writes no result). A same-status replay still publishes: that
+  recovers a crash between the status write and the publish.
+- **Pure layer**: `MarkDone`/`MarkFailed`/`MarkSkipped` leave a step that is
+  terminal with another status unchanged, and cascade nothing from it.
+- **`persistStatus`** refuses any change to a terminal record, skipped
+  included (a cascade from stale memory must not skip a done step).
+  `persistSkipped` treats that refusal as "already ended", not an error.
+- **`maybeFinalize`** writes only over a `running` meta, and decides from a
+  fresh `ListSteps`, never the caller's in-memory state. A lagging read shows a
+  step as not terminal yet, never as a wrong terminal status, so the worst
+  case is no finalization now; the sweep finalizes later.
+
+**Events are settled by outcome** (`settleEvent`): handled → Ack; failed →
+Nak (redelivered after 1s) while the event is younger than
+`Workflow.EventRetryWindow` (5m, from `Event.PublishedAt`, the JetStream
+message timestamp); `ErrDAGNotFound`, an older event, or no `PublishedAt` →
+Ack + log, and the sweep owns the repair. Before the #53 fix every event was acked
+even when handling failed, so one store error on the leader lost it (#53).
+Replay is safe because every transition an event drives is idempotent. Known
+gap: the sweep re-enqueues and finalizes, but does not cascade-skip, so a
+failed-step event dropped after the window leaves its pending dependents
+pending.
 
 ### Breakpoints are computed gates; `Held`, BP gates and `BPFence` are independent
 Per-step breakpoints are armed by matcher, at submit (`WithArmedBreakpoints`;

@@ -27,8 +27,15 @@ func (h *StepHook) OnStepDone(ctx context.Context, t *task.Task, result []byte) 
 	if t.DAGID == "" || t.StepID == "" {
 		return nil
 	}
-	if err := h.casUpdateStatus(ctx, t, StatusDone, "", ""); err != nil {
+	stored, err := h.casUpdateStatus(ctx, t, StatusDone, "", "")
+	if err != nil {
 		return err
+	}
+	if stored != StatusDone {
+		// The step already ended another way (a duplicate delivery of a
+		// failed, skipped or canceled step). Its record is final: write no
+		// result and announce nothing.
+		return nil
 	}
 	if err := h.store.PutResult(ctx, t.DAGID, t.StepID, result); err != nil {
 		return err
@@ -44,8 +51,15 @@ func (h *StepHook) OnStepFailed(ctx context.Context, t *task.Task, taskErr *task
 		return nil
 	}
 	msg := truncateErrorMessage(taskErr.Message, h.maxErrBytes)
-	if err := h.casUpdateStatus(ctx, t, StatusFailed, taskErr.Kind, msg); err != nil {
+	stored, err := h.casUpdateStatus(ctx, t, StatusFailed, taskErr.Kind, msg)
+	if err != nil {
 		return err
+	}
+	if stored != StatusFailed {
+		// The step already ended another way (a duplicate delivery of a done
+		// step). Its record is final: announce nothing, or the scheduler
+		// would fail a DAG that succeeded.
+		return nil
 	}
 	return publishEvent(ctx, h.bus, Event{Kind: EventCompleted, DAGID: t.DAGID,
 		StepID: t.StepID, Status: StatusFailed, ErrorKind: taskErr.Kind, ErrorMessage: msg})
@@ -61,18 +75,25 @@ func (h *StepHook) OnStepFailed(ctx context.Context, t *task.Task, taskErr *task
 // committed revision and the CAS commits.
 var casStaleRetryBackoff = 50 * time.Millisecond
 
-// casUpdateStatus retries on stale revision (another writer won the race, or a
-// direct-get read lagged the quorum). It backs off between attempts so a lagging
-// replica can converge rather than spinning on the same stale snapshot.
-func (h *StepHook) casUpdateStatus(ctx context.Context, t *task.Task, status StepStatus, errKind, errMsg string) error {
+// casUpdateStatus writes status unless the record is already terminal, and
+// returns the status the record holds afterwards: status on a write, or the
+// stored terminal status, which never changes. Callers publish a completion
+// event only when it equals the status they report. A same-status replay
+// (a crash between the write and the publish) still publishes, so a lost
+// event is recovered; a contradicting report publishes nothing.
+//
+// It retries on stale revision (another writer won the race, or a direct-get
+// read lagged the quorum), backing off between attempts so a lagging replica
+// can converge rather than spinning on the same stale snapshot.
+func (h *StepHook) casUpdateStatus(ctx context.Context, t *task.Task, status StepStatus, errKind, errMsg string) (StepStatus, error) {
 	const maxAttempts = 5
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		rec, rev, err := h.store.GetStep(ctx, t.DAGID, t.StepID)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if rec.IsTerminal() {
-			return nil
+			return rec.Status, nil
 		}
 		rec.Status = status
 		rec.ErrorKind = errKind
@@ -81,21 +102,21 @@ func (h *StepHook) casUpdateStatus(ctx context.Context, t *task.Task, status Ste
 		rec.FinishedAt = time.Now().UTC()
 		_, err = h.store.PutStep(ctx, t.DAGID, t.StepID, rec, rev)
 		if err == nil {
-			return nil
+			return status, nil
 		}
 		if !errors.Is(err, ErrStaleRevision) {
-			return err
+			return "", err
 		}
 		// Stale revision — let the lagging replica converge before re-reading.
 		if attempt < maxAttempts-1 {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return "", ctx.Err()
 			case <-time.After(casStaleRetryBackoff * time.Duration(attempt+1)):
 			}
 		}
 	}
-	return ErrStaleRevision
+	return "", ErrStaleRevision
 }
 
 // DefaultMaxStepErrorBytes bounds how many bytes of a failed step's error

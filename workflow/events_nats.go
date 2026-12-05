@@ -83,6 +83,9 @@ func (b *NatsBus) Subscribe(ctx context.Context, filter string, handler func(Eve
 		}
 		ev.Ack = func() error { return msg.Ack() }
 		ev.Nak = func() error { return msg.NakWithDelay(time.Second) }
+		if md, err := msg.Metadata(); err == nil {
+			ev.PublishedAt = md.Timestamp
+		}
 		handler(ev)
 	})
 	if err != nil {

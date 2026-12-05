@@ -416,8 +416,11 @@ func (s *DAGState) MarkDone(stepID string) ([]string, error) {
 	if !ok {
 		return nil, ErrStepNotFound
 	}
-	if step.Status == StatusDone {
-		return nil, nil // idempotent
+	if step.IsTerminal() {
+		// Idempotent for done. A terminal step never moves to another
+		// terminal status: a late "done" (a duplicate delivery) for a
+		// failed, skipped or canceled step changes nothing.
+		return nil, nil
 	}
 	step.Status = StatusDone
 	step.FinishedAt = time.Now().UTC()
@@ -427,10 +430,17 @@ func (s *DAGState) MarkDone(stepID string) ([]string, error) {
 
 // MarkFailed transitions to `failed` (idempotent) and cascade-skips all downstream
 // steps whose required deps are unsatisfied by the failure. Returns (newlyReady, newlySkipped).
+// A step that is already done, skipped or canceled is left unchanged.
 func (s *DAGState) MarkFailed(stepID, errorKind, errorMessage string) (newlyReady, newlySkipped []string, err error) {
 	step, ok := s.Steps[stepID]
 	if !ok {
 		return nil, nil, ErrStepNotFound
+	}
+	if step.IsTerminal() && step.Status != StatusFailed {
+		// A terminal step never moves to another terminal status: a late
+		// failure (a duplicate delivery) of a done step changes nothing and
+		// cascades nothing.
+		return nil, nil, nil
 	}
 	if step.Status != StatusFailed {
 		step.Status = StatusFailed
@@ -444,10 +454,14 @@ func (s *DAGState) MarkFailed(stepID, errorKind, errorMessage string) (newlyRead
 }
 
 // MarkSkipped transitions to `skipped` (idempotent) and cascade-skips downstream.
+// A step that is already done, failed or canceled is left unchanged.
 func (s *DAGState) MarkSkipped(stepID string) ([]string, error) {
 	step, ok := s.Steps[stepID]
 	if !ok {
 		return nil, ErrStepNotFound
+	}
+	if step.IsTerminal() && step.Status != StatusSkipped {
+		return nil, nil // terminal is final; see MarkFailed
 	}
 	if step.Status != StatusSkipped {
 		step.Status = StatusSkipped

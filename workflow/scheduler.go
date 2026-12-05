@@ -146,6 +146,13 @@ func (s *Scheduler) sweep(ctx context.Context) error {
 			ready := state.ReadyToRun()
 			err = s.enqueueReady(ctx, state, ready)
 			s.markBlockedBreakpoints(ctx, state)
+			// Repair: every step is terminal but the meta is still running,
+			// because the last completion event was lost (its handling kept
+			// failing past EventRetryWindow, or a publish was lost). Nothing
+			// else would ever finalize it.
+			if err == nil {
+				err = s.maybeFinalize(ctx, state)
+			}
 			s.mu.Unlock()
 			_ = err
 
@@ -211,7 +218,34 @@ func (s *Scheduler) onEvent(ctx context.Context, ev Event) {
 	s.mu.Lock()
 	err := s.handleEvent(ctx, ev)
 	s.mu.Unlock()
-	_ = err // production impl should log; swallowing here keeps durable delivery alive
+	s.settleEvent(ev, err)
+}
+
+// settleEvent acks a handled event and redelivers one whose handling failed.
+// An ack after a failure would lose the event for good: a lost completion of
+// the last step left its DAG running forever. Replaying an event is safe:
+// every transition it drives is idempotent (MarkX, the persistStatus CAS, and
+// the Nats-Msg-Id dedupe of step enqueues), so work done before the failure
+// is not done twice.
+//
+// Redelivery is bounded so a poison event cannot loop forever: an error for a
+// deleted DAG is acked at once, and any other error is acked once the event is
+// older than Workflow.EventRetryWindow. From then on the sweep repairs the DAG
+// (re-enqueue of ready steps, finalization).
+func (s *Scheduler) settleEvent(ev Event, err error) {
+	if err == nil || errors.Is(err, ErrDAGNotFound) {
+		if ev.Ack != nil {
+			_ = ev.Ack()
+		}
+		return
+	}
+	log := s.wf.logger().With("dag_id", ev.DAGID, "step_id", ev.StepID, "kind", ev.Kind, "err", err)
+	if !ev.PublishedAt.IsZero() && time.Since(ev.PublishedAt) < s.wf.eventRetryWindow() && ev.Nak != nil {
+		log.Warn("workflow scheduler: handling an event failed; redelivering it")
+		_ = ev.Nak()
+		return
+	}
+	log.Error("workflow scheduler: handling an event failed; dropping it, the sweep repairs the DAG")
 	if ev.Ack != nil {
 		_ = ev.Ack()
 	}
@@ -281,7 +315,7 @@ func (s *Scheduler) onResumed(ctx context.Context, state *DAGState) error {
 			continue
 		}
 		for _, skipped := range state.cascadeSkipFrom(id) {
-			if err := s.persistStatus(ctx, state.Meta.ID, skipped, StatusSkipped); err != nil {
+			if err := s.persistSkipped(ctx, state.Meta.ID, skipped); err != nil {
 				return err
 			}
 		}
@@ -310,7 +344,7 @@ func (s *Scheduler) onCompleted(ctx context.Context, state *DAGState, ev Event) 
 	}
 	newlyReady := state.ReadyToRun()
 	for _, skipped := range newlySkipped {
-		if err := s.persistStatus(ctx, ev.DAGID, skipped, StatusSkipped); err != nil {
+		if err := s.persistSkipped(ctx, ev.DAGID, skipped); err != nil {
 			return err
 		}
 	}
@@ -458,10 +492,10 @@ func (s *Scheduler) snapshotUpstream(ctx context.Context, state *DAGState) (map[
 }
 
 // persistStatus CAS-updates a step's status in the store. Retries on stale.
-// Returns errStepNotEnqueueable when the stored record is in a terminal state
-// that the requested status cannot override, or is held by Pause (held→running
-// refused — the step-level pause fence) — callers must treat this as "don't
-// enqueue" rather than a silent no-op.
+// Returns errStepNotEnqueueable when the stored record is terminal (a terminal
+// record never changes), or is held by Pause (held→running refused — the
+// step-level pause fence) — callers must treat this as "don't enqueue" (or,
+// for a cascade skip, "already ended") rather than a silent no-op.
 func (s *Scheduler) persistStatus(ctx context.Context, dagID, stepID string, status StepStatus) error {
 	for attempt := 0; attempt < 5; attempt++ {
 		rec, rev, err := s.wf.Store.GetStep(ctx, dagID, stepID)
@@ -487,7 +521,9 @@ func (s *Scheduler) persistStatus(ctx context.Context, dagID, stepID string, sta
 			}
 			rec.BPFence = nil // every token was void (released); drop them
 		}
-		if rec.IsTerminal() && status != StatusSkipped {
+		if rec.IsTerminal() {
+			// Terminal is final, skipped included: a cascade computed from a
+			// stale in-memory state must not turn a done step into skipped.
 			return errStepNotEnqueueable
 		}
 		rec.Status = status
@@ -503,6 +539,17 @@ func (s *Scheduler) persistStatus(ctx context.Context, dagID, stepID string, sta
 		}
 	}
 	return ErrStaleRevision
+}
+
+// persistSkipped writes a cascade skip. A step whose stored record is already
+// terminal (it ended before the cascade reached it, or the cascade came from
+// a stale in-memory state) keeps its status: that is not an error.
+func (s *Scheduler) persistSkipped(ctx context.Context, dagID, stepID string) error {
+	err := s.persistStatus(ctx, dagID, stepID, StatusSkipped)
+	if errors.Is(err, errStepNotEnqueueable) {
+		return nil
+	}
+	return err
 }
 
 // markBlockedBreakpoints CAS-writes advisory BPBefore/BPAfter=blocked (+
@@ -625,20 +672,38 @@ func (s *Scheduler) finalizeDAG(ctx context.Context, state *DAGState) error {
 	return nil
 }
 
-// maybeFinalize checks if all steps are terminal; if so, updates DAG meta status.
+// maybeFinalize writes the DAG's final status (done or failed) when every step
+// is terminal. Only a running DAG is finalized: a final meta (done, failed,
+// canceled) never changes, and a pausing or paused DAG has its own path
+// (finalizeDAG, the sweep's paused case).
+//
+// state is only a cheap pre-check. The decision is made from a fresh read of
+// the stored step records, which are final once terminal, never from the
+// caller's in-memory copy: that copy can hold a stale cascade skip of a step
+// that is actually done. A read that lags our own writes shows a step as not
+// terminal yet, never as a wrong terminal status, so the worst case is no
+// finalization here; the sweep finalizes the DAG on its next pass.
 func (s *Scheduler) maybeFinalize(ctx context.Context, state *DAGState) error {
-	status, done := state.Terminal()
-	if !done {
+	if _, done := state.Terminal(); !done {
 		return nil
 	}
 	meta, rev, err := s.wf.Store.GetMeta(ctx, state.Meta.ID)
 	if err != nil {
 		return err
 	}
-	if meta.Status == DAGStatusCanceled || meta.Status == DAGStatusPausing || meta.Status == DAGStatusPaused {
+	if meta.Status != DAGStatusRunning {
 		return nil
 	}
-	if meta.Status == status {
+	steps, err := s.wf.Store.ListSteps(ctx, state.Meta.ID)
+	if err != nil {
+		return err
+	}
+	fresh := &DAGState{Meta: meta, Steps: make(map[string]StepRecord, len(steps))}
+	for _, rec := range steps {
+		fresh.Steps[rec.StepID] = rec
+	}
+	status, done := fresh.Terminal()
+	if !done {
 		return nil
 	}
 	meta.Status = status

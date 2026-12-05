@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -41,8 +42,38 @@ type Workflow struct {
 	// limits) is raised as well.
 	MaxSubmitBatch int
 
+	// EventRetryWindow bounds how long the scheduler redelivers an event whose
+	// handling keeps failing (a store or enqueue error, typically during a
+	// restart or leader change). Inside the window the event is Nak'ed and
+	// handled again; after it, the event is acked and logged, and the leader
+	// sweep owns the repair. Measured from Event.PublishedAt; an event with
+	// no PublishedAt (a custom EventBus that does not set it) is never
+	// redelivered. 0 ⇒ DefaultEventRetryWindow.
+	EventRetryWindow time.Duration
+
+	// Logger receives scheduler errors (events whose handling failed).
+	// nil ⇒ slog.Default().
+	Logger *slog.Logger
+
 	hooksMu     sync.RWMutex
 	submitHooks []SubmitHook
+}
+
+// DefaultEventRetryWindow is Workflow.EventRetryWindow's default.
+const DefaultEventRetryWindow = 5 * time.Minute
+
+func (wf *Workflow) eventRetryWindow() time.Duration {
+	if wf.EventRetryWindow > 0 {
+		return wf.EventRetryWindow
+	}
+	return DefaultEventRetryWindow
+}
+
+func (wf *Workflow) logger() *slog.Logger {
+	if wf.Logger != nil {
+		return wf.Logger
+	}
+	return slog.Default()
 }
 
 // DefaultMaxSubmitBatch is Workflow.MaxSubmitBatch's default: nats-server's
