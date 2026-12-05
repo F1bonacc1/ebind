@@ -37,12 +37,18 @@ const (
 // default). Transient; nothing was stored.
 var errBatchBusy = errors.New("workflow: too many atomic batches in flight")
 
-// How long CreateDAG keeps retrying transient batch rejections. A disabled
+// How long an atomic batch keeps retrying transient rejections. A disabled
 // atomic flag is retried briefly too: a new process between creating the
 // bucket and enabling the flag (NewNatsStore) leaves it off for a moment.
+// "No responders" is retried for the same reason nats.go's
+// jetstream.Publish retries it (for 500ms): right after the stream is
+// created, or while its leader changes, a server may not know yet who serves
+// the subject. Raw batch requests do not get that retry, and CI showed the
+// window can last longer than nats.go's.
 var (
 	batchBusyRetryFor      = 10 * time.Second
 	atomicDisabledRetryFor = 2 * time.Second
+	noRespondersRetryFor   = 2 * time.Second
 )
 
 // batchMsg is one KV write of an atomic batch. expect is the key's expected
@@ -134,8 +140,9 @@ func (s *NatsStore) CompleteStep(ctx context.Context, dagID, stepID string, rec 
 }
 
 // publishAtomicRetry is publishAtomic, retrying the transient rejections: a
-// full in-flight table (for batchBusyRetryFor) and a disabled atomic flag
-// (for atomicDisabledRetryFor). Each rejection means nothing was stored.
+// full in-flight table (for batchBusyRetryFor), a disabled atomic flag (for
+// atomicDisabledRetryFor) and no responders before the commit (for
+// noRespondersRetryFor). Each of them means nothing was stored.
 func (s *NatsStore) publishAtomicRetry(ctx context.Context, msgs []batchMsg) (uint64, error) {
 	start := time.Now()
 	backoff := 5 * time.Millisecond
@@ -143,7 +150,8 @@ func (s *NatsStore) publishAtomicRetry(ctx context.Context, msgs []batchMsg) (ui
 		first, err := s.publishAtomic(ctx, msgs)
 		switch {
 		case errors.Is(err, errBatchBusy) && time.Since(start) < batchBusyRetryFor,
-			errors.Is(err, ErrAtomicPublishDisabled) && time.Since(start) < atomicDisabledRetryFor:
+			errors.Is(err, ErrAtomicPublishDisabled) && time.Since(start) < atomicDisabledRetryFor,
+			retryNoResponders(err) && time.Since(start) < noRespondersRetryFor:
 			if serr := sleepCtx(ctx, backoff+rand.N(backoff)); serr != nil {
 				return 0, serr
 			}
@@ -152,6 +160,14 @@ func (s *NatsStore) publishAtomicRetry(ctx context.Context, msgs []batchMsg) (ui
 			return first, err
 		}
 	}
+}
+
+// retryNoResponders reports whether err is "no responders" before the
+// commit. No server took the batch's first message, so nothing was stored
+// and the batch can be sent again. The commit's own errors are wrapped in
+// ErrSubmitUncertain and are never retried: the outcome is unknown there.
+func retryNoResponders(err error) bool {
+	return errors.Is(err, nats.ErrNoResponders) && !errors.Is(err, ErrSubmitUncertain)
 }
 
 // expectTombstones reads each key's last message from the stream leader. It
