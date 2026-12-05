@@ -26,6 +26,10 @@ const (
 	keyStepPrefix   = ".step."
 	keyResultPrefix = ".result."
 	keySignalPrefix = ".signal."
+
+	// keyExclusivePrefix starts every exclusive key record's KV key; see
+	// exclusiveKey.
+	keyExclusivePrefix = "_ebind.exclusive.="
 )
 
 // NatsStore is a JetStream KV-backed StateStore. Uses KV's built-in revision
@@ -106,6 +110,16 @@ func resultKey(dagID, stepID string) string { return dagID + keyResultPrefix + s
 // record value — never decode it from the key.
 func signalKey(dagID, name string) string {
 	return dagID + keySignalPrefix + base64.RawURLEncoding.EncodeToString([]byte(name))
+}
+
+// exclusiveKey is the KV key of an exclusive key's record: a fixed prefix,
+// then the key base64url-encoded (keys are arbitrary text). It never equals
+// a DAG's key, whatever the DAG ID: it has no ".step.", ".result." or
+// ".signal." token, and its last token starts with '=', which no base64url
+// output contains, so it is never "meta" and never ends in ".meta" (ListDAGs
+// keeps only keys ending in ".meta").
+func exclusiveKey(key string) string {
+	return keyExclusivePrefix + base64.RawURLEncoding.EncodeToString([]byte(key))
 }
 
 func (s *NatsStore) GetMeta(ctx context.Context, dagID string) (DAGMeta, uint64, error) {
@@ -462,6 +476,51 @@ func (s *NatsStore) ListSignals(ctx context.Context, dagID string) ([]SignalReco
 		}
 	}
 	return out, nil
+}
+
+// GetExclusiveKey implements StateStore with a leader read (leaderMsg). The
+// revision is the record's stream sequence, which the stream never reuses.
+func (s *NatsStore) GetExclusiveKey(ctx context.Context, key string) (ExclusiveKeyRecord, uint64, error) {
+	val, seq, live, err := s.leaderMsg(ctx, kvSubjectPrefix+exclusiveKey(key))
+	if err != nil {
+		return ExclusiveKeyRecord{}, 0, err
+	}
+	if !live {
+		return ExclusiveKeyRecord{}, 0, ErrExclusiveKeyNotFound
+	}
+	var rec ExclusiveKeyRecord
+	if err := json.Unmarshal(val, &rec); err != nil {
+		return ExclusiveKeyRecord{}, 0, err
+	}
+	return rec, seq, nil
+}
+
+// DeleteExclusiveKey implements StateStore: a KV delete (tombstone) expected
+// at the record's revision.
+func (s *NatsStore) DeleteExclusiveKey(ctx context.Context, key string, expectedRev uint64) error {
+	if expectedRev == 0 {
+		// No revision to expect (KV would delete unconditionally): only an
+		// absent key matches.
+		if _, _, err := s.GetExclusiveKey(ctx, key); !errors.Is(err, ErrExclusiveKeyNotFound) {
+			if err != nil {
+				return err
+			}
+			return ErrStaleRevision
+		}
+		return nil
+	}
+	err := s.kv.Delete(ctx, exclusiveKey(key), jetstream.LastRevision(expectedRev))
+	switch {
+	case err == nil, errors.Is(err, jetstream.ErrKeyNotFound):
+		return nil
+	case strings.Contains(err.Error(), "wrong last sequence"):
+		// Missing (already deleted) is fine; anything else changed it.
+		if _, _, gerr := s.GetExclusiveKey(ctx, key); errors.Is(gerr, ErrExclusiveKeyNotFound) {
+			return nil
+		}
+		return ErrStaleRevision
+	}
+	return err
 }
 
 func (s *NatsStore) DeleteSignal(ctx context.Context, dagID, name string) error {

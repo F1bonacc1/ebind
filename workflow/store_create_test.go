@@ -129,6 +129,192 @@ func runCreateDAGContract(t *testing.T, newStore func(t *testing.T) StateStore) 
 			t.Errorf("create over live DAG: got %v, want ErrStaleRevision", err)
 		}
 	})
+
+	runExclusiveKeyContract(t, newStore)
+}
+
+// claimFixture is createFixture plus a claim on key at expectedRev.
+func claimFixture(dagID, key string, expectedRev uint64, stepIDs ...string) DAGCreate {
+	c := createFixture(dagID, stepIDs...)
+	c.Meta.ExclusiveKeys = []string{key}
+	c.Claims = []ExclusiveClaim{{Record: ExclusiveKeyRecord{Key: key, DAGID: dagID}, ExpectedRev: expectedRev}}
+	return c
+}
+
+func mustGetKey(t *testing.T, s StateStore, key string) (ExclusiveKeyRecord, uint64) {
+	t.Helper()
+	rec, rev, err := s.GetExclusiveKey(context.Background(), key)
+	if err != nil {
+		t.Fatalf("GetExclusiveKey(%q): %v", key, err)
+	}
+	if rev == 0 {
+		t.Fatalf("GetExclusiveKey(%q): revision 0", key)
+	}
+	return rec, rev
+}
+
+// runExclusiveKeyContract is the CreateDAG claim and key record part of the
+// store contract.
+func runExclusiveKeyContract(t *testing.T, newStore func(t *testing.T) StateStore) {
+	t.Run("ExclusiveKey_NotFound", func(t *testing.T) {
+		s := newStore(t)
+		if _, _, err := s.GetExclusiveKey(context.Background(), "k"); !errors.Is(err, ErrExclusiveKeyNotFound) {
+			t.Fatalf("got %v, want ErrExclusiveKeyNotFound", err)
+		}
+	})
+
+	t.Run("CreateDAG_Claim_CommitsKeyRecord", func(t *testing.T) {
+		s := newStore(t)
+		if _, err := s.CreateDAG(context.Background(), claimFixture("d", "k", 0, "a")); err != nil {
+			t.Fatal(err)
+		}
+		rec, _ := mustGetKey(t, s, "k")
+		if rec.Key != "k" || rec.DAGID != "d" {
+			t.Fatalf("record = %+v", rec)
+		}
+	})
+
+	t.Run("CreateDAG_Claim_StaleRevision_WritesNothing", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		if _, err := s.CreateDAG(ctx, claimFixture("d1", "k", 0, "a")); err != nil {
+			t.Fatal(err)
+		}
+		_, rev := mustGetKey(t, s, "k")
+		for _, expect := range []uint64{0, rev + 1000} {
+			if _, err := s.CreateDAG(ctx, claimFixture("d2", "k", expect, "a")); !errors.Is(err, ErrStaleRevision) {
+				t.Fatalf("claim at %d over revision %d: got %v, want ErrStaleRevision", expect, rev, err)
+			}
+			assertAbsent(t, s, "d2", "a")
+		}
+		if rec, got := mustGetKey(t, s, "k"); rec.DAGID != "d1" || got != rev {
+			t.Fatalf("key changed by a rejected create: %+v at %d", rec, got)
+		}
+	})
+
+	t.Run("CreateDAG_Claim_Takeover", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		if _, err := s.CreateDAG(ctx, claimFixture("d1", "k", 0, "a")); err != nil {
+			t.Fatal(err)
+		}
+		_, rev := mustGetKey(t, s, "k")
+		if _, err := s.CreateDAG(ctx, claimFixture("d2", "k", rev, "a")); err != nil {
+			t.Fatalf("takeover at revision %d: %v", rev, err)
+		}
+		rec, next := mustGetKey(t, s, "k")
+		if rec.DAGID != "d2" || next <= rev {
+			t.Fatalf("after takeover: %+v at %d (was %d)", rec, next, rev)
+		}
+		// The old revision is spent.
+		if _, err := s.CreateDAG(ctx, claimFixture("d3", "k", rev, "a")); !errors.Is(err, ErrStaleRevision) {
+			t.Fatalf("second takeover at the old revision: got %v, want ErrStaleRevision", err)
+		}
+	})
+
+	t.Run("CreateDAG_Claim_ConflictOnStep_ClaimsNothing", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		if _, err := s.PutStep(ctx, "d", "a", StepRecord{DAGID: "d", StepID: "a"}, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CreateDAG(ctx, claimFixture("d", "k", 0, "a")); !errors.Is(err, ErrStaleRevision) {
+			t.Fatalf("got %v, want ErrStaleRevision", err)
+		}
+		if _, _, err := s.GetExclusiveKey(ctx, "k"); !errors.Is(err, ErrExclusiveKeyNotFound) {
+			t.Fatalf("key claimed by a rejected create: %v", err)
+		}
+	})
+
+	t.Run("DeleteExclusiveKey_CAS", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		if _, err := s.CreateDAG(ctx, claimFixture("d1", "k", 0, "a")); err != nil {
+			t.Fatal(err)
+		}
+		_, rev := mustGetKey(t, s, "k")
+		if err := s.DeleteExclusiveKey(ctx, "k", rev+1000); !errors.Is(err, ErrStaleRevision) {
+			t.Fatalf("delete at a wrong revision: got %v, want ErrStaleRevision", err)
+		}
+		mustGetKey(t, s, "k")
+		if err := s.DeleteExclusiveKey(ctx, "k", rev); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		if _, _, err := s.GetExclusiveKey(ctx, "k"); !errors.Is(err, ErrExclusiveKeyNotFound) {
+			t.Fatalf("after delete: got %v, want ErrExclusiveKeyNotFound", err)
+		}
+		if err := s.DeleteExclusiveKey(ctx, "never", 0); err != nil {
+			t.Fatalf("delete of a missing key: %v", err)
+		}
+	})
+
+	t.Run("CreateDAG_Claim_AfterDelete_NoABA", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		if _, err := s.CreateDAG(ctx, claimFixture("d1", "k", 0, "a")); err != nil {
+			t.Fatal(err)
+		}
+		_, old := mustGetKey(t, s, "k")
+		if err := s.DeleteExclusiveKey(ctx, "k", old); err != nil {
+			t.Fatal(err)
+		}
+		// A deleted key counts as absent.
+		if _, err := s.CreateDAG(ctx, claimFixture("d2", "k", 0, "a")); err != nil {
+			t.Fatalf("claim after delete: %v", err)
+		}
+		// A claimer that read the key before the delete must not overwrite
+		// the new claim: revisions are never reused.
+		if _, err := s.CreateDAG(ctx, claimFixture("d3", "k", old, "a")); !errors.Is(err, ErrStaleRevision) {
+			t.Fatalf("claim at a pre-delete revision: got %v, want ErrStaleRevision", err)
+		}
+		if rec, _ := mustGetKey(t, s, "k"); rec.DAGID != "d2" {
+			t.Fatalf("key = %+v, want d2", rec)
+		}
+	})
+
+	t.Run("CreateDAG_Claim_Takeover_PinnedIDAfterDelete", func(t *testing.T) {
+		// The DAG's own keys hold tombstones (resolved inside CreateDAG)
+		// while the claim is a takeover at a live revision.
+		s := newStore(t)
+		ctx := context.Background()
+		if _, err := s.CreateDAG(ctx, createFixture("pin", "a")); err != nil {
+			t.Fatal(err)
+		}
+		if err := DeleteDAG(ctx, &Workflow{Store: s}, "pin"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CreateDAG(ctx, claimFixture("other", "k", 0, "a")); err != nil {
+			t.Fatal(err)
+		}
+		_, rev := mustGetKey(t, s, "k")
+		if _, err := s.CreateDAG(ctx, claimFixture("pin", "k", rev, "a")); err != nil {
+			t.Fatalf("takeover by a pinned ID over tombstones: %v", err)
+		}
+		if rec, _ := mustGetKey(t, s, "k"); rec.DAGID != "pin" {
+			t.Fatalf("key = %+v, want pin", rec)
+		}
+	})
+
+	t.Run("ExclusiveKey_NotListedAsDAG", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		// "\x99\xeb\x5a" base64url-encodes to "meta": the key record must
+		// still not look like a DAG meta key.
+		for _, key := range []string{"k", "\x99\xeb\x5a", "a.meta", "x.step.y"} {
+			if _, err := s.CreateDAG(ctx, claimFixture("d-"+fmt.Sprint(len(key)), key, 0, "a")); err != nil {
+				t.Fatalf("claim %q: %v", key, err)
+			}
+		}
+		dags, err := s.ListDAGs(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range dags {
+			if m.ID == "" {
+				t.Fatalf("ListDAGs returned a key record as a DAG: %+v", dags)
+			}
+		}
+	})
 }
 
 func TestNatsStore_CreateDAGContract(t *testing.T) {
