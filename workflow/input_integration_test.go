@@ -48,7 +48,7 @@ func hInputNone(ctx context.Context) (string, error) {
 	if errors.Is(err, workflow.ErrInputNotFound) {
 		return "none", nil
 	}
-	return "", fmt.Errorf("Input on a DAG without input: %v", err)
+	return "", fmt.Errorf("input on a DAG without input: %w", err)
 }
 
 func awaitDone(t *testing.T, wf *workflow.Workflow, dagID string) {
