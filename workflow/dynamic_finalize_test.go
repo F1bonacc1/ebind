@@ -56,7 +56,7 @@ func (s *keysThenValuesStore) ListSteps(ctx context.Context, dagID string) ([]St
 	inject()
 	out := make([]StepRecord, 0, len(keys))
 	for _, k := range keys {
-		rec, _, err := s.StateStore.GetStep(ctx, dagID, k.StepID)
+		rec, _, err := s.GetStep(ctx, dagID, k.StepID)
 		if err != nil {
 			return nil, err
 		}
