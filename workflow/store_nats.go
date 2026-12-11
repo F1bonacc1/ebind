@@ -45,6 +45,10 @@ type NatsStore struct {
 	nc        *nats.Conn
 	apiPrefix string
 	timeout   time.Duration
+
+	// multiLastHook replaces directMultiLast in tests (a lagging replica, a
+	// refused read).
+	multiLastHook func(ctx context.Context, filters []string) (multiLastResult, error)
 }
 
 // NewNatsStore creates (or opens) the KV bucket and returns a NatsStore. It
