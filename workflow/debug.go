@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -21,6 +23,10 @@ type DAGDebug struct {
 	Blockers      []StepBlocker      // Pending steps still waiting on non-terminal deps
 	Breakpoints   []BreakpointInfo   // declared breakpoints with computed state
 	Signals       []SignalInfo       // referenced/delivered signals with computed state
+	// Input is the DAG's input (WithInput); nil when it has none. WriteDebug
+	// prints only its size: the input may carry personal data, and debug
+	// output tends to end up in logs.
+	Input json.RawMessage `json:",omitempty"`
 }
 
 // StepDebug enriches StepRecord with computed per-step durations.
@@ -60,6 +66,16 @@ func Debug(ctx context.Context, wf *Workflow, dagID string) (DAGDebug, error) {
 	if err != nil {
 		return DAGDebug{}, err
 	}
+	var input json.RawMessage
+	if meta.InputSize > 0 {
+		data, err := wf.Store.GetInput(ctx, dagID)
+		switch {
+		case err == nil:
+			input = data
+		case !errors.Is(err, ErrInputNotFound): // a DAG being deleted has none
+			return DAGDebug{}, err
+		}
+	}
 
 	sort.Slice(steps, func(i, j int) bool {
 		if !steps[i].AddedAt.Equal(steps[j].AddedAt) {
@@ -78,6 +94,7 @@ func Debug(ctx context.Context, wf *Workflow, dagID string) (DAGDebug, error) {
 		Steps:       make([]StepDebug, 0, len(steps)),
 		Counts:      map[StepStatus]int{},
 		Breakpoints: ComputeBreakpoints(meta, steps),
+		Input:       input,
 		Signals:     ComputeSignals(meta, steps, sigs),
 	}
 	bpNotes := breakpointNotes(dbg.Breakpoints)
@@ -252,6 +269,11 @@ func WriteDebug(w io.Writer, dbg DAGDebug) error {
 	}
 	if len(dbg.Meta.Labels) > 0 {
 		if _, err := fmt.Fprintf(w, "  labels: %s\n", strings.Join(dbg.Meta.Labels, ", ")); err != nil {
+			return err
+		}
+	}
+	if dbg.Meta.InputSize > 0 {
+		if _, err := fmt.Fprintf(w, "  input: %d bytes\n", dbg.Meta.InputSize); err != nil {
 			return err
 		}
 	}

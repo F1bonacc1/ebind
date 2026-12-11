@@ -26,6 +26,7 @@ const (
 	keyStepPrefix   = ".step."
 	keyResultPrefix = ".result."
 	keySignalPrefix = ".signal."
+	keyInputSuffix  = ".input"
 
 	// keyExclusivePrefix starts every exclusive key record's KV key; see
 	// exclusiveKey.
@@ -102,6 +103,11 @@ func jsAPIPrefix(opts jetstream.JetStreamOptions) string {
 func metaKey(dagID string) string           { return dagID + keyMetaSuffix }
 func stepKey(dagID, stepID string) string   { return dagID + keyStepPrefix + stepID }
 func resultKey(dagID, stepID string) string { return dagID + keyResultPrefix + stepID }
+
+// inputKey is the KV key of a DAG's input. It never matches another of the
+// DAG's own keys, nor the ListDAGs (".meta" suffix), ListSteps (".step."
+// prefix) or WatchDAG filters.
+func inputKey(dagID string) string { return dagID + keyInputSuffix }
 
 // signalKey base64url-encodes the signal name: names are arbitrary user text,
 // while KV keys allow only [-/_=.a-zA-Z0-9]. The encoded alphabet ([A-Za-z0-9_-],
@@ -408,6 +414,36 @@ func (s *NatsStore) GetResult(ctx context.Context, dagID, stepID string) ([]byte
 func (s *NatsStore) PutResult(ctx context.Context, dagID, stepID string, data []byte) error {
 	_, err := s.kv.Put(ctx, resultKey(dagID, stepID), data)
 	return err
+}
+
+// GetInput reads the input with a direct get. A miss is read again from the
+// stream leader: right after a Submit, or after a node restart, a lagging
+// replica may not have the input yet, and a reader must never conclude that
+// a DAG has no input from that. The input never changes, so a hit is never
+// stale.
+func (s *NatsStore) GetInput(ctx context.Context, dagID string) ([]byte, error) {
+	entry, err := s.kv.Get(ctx, inputKey(dagID))
+	if err == nil {
+		return entry.Value(), nil
+	}
+	if !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, err
+	}
+	val, _, live, err := s.leaderMsg(ctx, kvSubjectPrefix+inputKey(dagID))
+	if err != nil {
+		return nil, err
+	}
+	if !live {
+		return nil, ErrInputNotFound
+	}
+	return val, nil
+}
+
+func (s *NatsStore) DeleteInput(ctx context.Context, dagID string) error {
+	if err := s.kv.Delete(ctx, inputKey(dagID)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return err
+	}
+	return nil
 }
 
 func (s *NatsStore) DeleteMeta(ctx context.Context, dagID string) error {

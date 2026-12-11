@@ -139,6 +139,7 @@ Key behaviors:
 - `workflow.Optional()` - `enrich`'s failure does not fail the DAG.
 - `workflow.WithRetry(policy)` - per-DAG default retry, also applied to steps added dynamically via `FromContext`; `workflow.WithStepRetry(policy)` overrides per-step. Steps with neither use the worker's `DefaultRetryPolicy`.
 - `workflow.WithLabels("billing", "nightly")` - immutable topic tags for querying workflow history (see below).
+- `workflow.WithInput(req)` - store the request that created the DAG with it, immutable, readable by DAG ID and from every step (see below).
 - From inside a handler, `workflow.FromContext(ctx).Step(...)` adds more steps dynamically.
 - `workflow.Pause` / `workflow.Resume` - graceful whole-DAG pause: in-flight steps drain, pending steps are fenced.
 - `dag.Submit(ctx, wf, workflow.StartPaused())` - submit a DAG paused, every step held, so nothing runs until `Resume` (or `ebctl dag resume`). Unlike `Pause` right after `Submit`, which races the already-enqueued roots, nothing can start in between.
@@ -341,6 +342,39 @@ result, err := workflow.AwaitByID[Profile](ctx, wfB, dagID, stepID)
 ```
 
 `AwaitByID` uses NATS KV `IncludeHistory()` under the hood, so late subscribers still receive results that were written before they started watching. See [`examples/11-workflow-resume`](./examples/11-workflow-resume) for a runnable two-invocation demo.
+
+### The DAG's input - what it was started with
+
+Store the request that created a DAG (its parameters, submitter, request ID) with the DAG instead of encoding it in labels, copying it into every step's arguments, or keeping a run record of your own:
+
+```go
+dag := workflow.New(workflow.WithInput(UpgradeRequest{Cluster: "eu-1", Version: "1.30", Submitter: "ann"}))
+dag.Step("drain", Drain)
+_ = dag.Submit(ctx, wf)
+
+// By DAG ID, from any process:
+req, err := workflow.GetInput[UpgradeRequest](ctx, wf, dagID)
+
+// In any step handler of the DAG, dynamic steps included:
+func Drain(ctx context.Context) error {
+    var req UpgradeRequest
+    if err := workflow.FromContext(ctx).Input(&req); err != nil {
+        return err
+    }
+    // ...
+}
+
+// Rerun a failed or canceled DAG with the same input:
+raw, _ := workflow.GetInputRaw(ctx, wf, oldID)
+rerun := workflow.New(workflow.WithInput(raw))
+```
+
+- The input is encoded as JSON at `WithInput` and committed by `Submit` in the same atomic batch as the DAG: there is never a DAG without its input or the reverse. It never changes, and `DeleteDAG` removes it.
+- It lives under its own KV key (`<dag_id>.input`), not in the meta, so status changes and `ListDAGs` never carry it. `DAGMeta.InputSize` records its size.
+- `Workflow.MaxInputBytes` (default 256 KiB) bounds it: a larger input fails `Submit` with `ErrInputTooLarge` before anything is written. The input counts as one record toward `MaxSubmitBatch`.
+- `GetInput` returns `ErrInputNotFound` for a DAG submitted without an input and `ErrDAGNotFound` for a missing DAG.
+- `Debug` returns the input; `WriteDebug` (and `ebctl dag get`) prints only its size, since an input often carries personal data and debug output ends up in logs. `ebctl dag input <dag-id>` prints the input itself.
+- Delete DAGs that have an input with this release's `DeleteDAG` (and `ebctl`): an older one leaves the input key behind, and a DAG resubmitted with the same `WithDAGID` and an input then fails with `ErrStaleRevision`.
 
 ### Labeling & querying workflow history
 

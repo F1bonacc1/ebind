@@ -7,7 +7,7 @@ import (
 )
 
 // DeleteDAG removes all KV records for a DAG: each step, each result, each
-// delivered signal, the meta, and the record of each exclusive key that
+// delivered signal, the input, the meta, and the record of each exclusive key that
 // still points to the DAG (which frees the key). Safe to call against a non-existent DAG
 // (returns ErrDAGNotFound if meta is missing — but only after step/result
 // cleanup has been attempted).
@@ -47,6 +47,12 @@ func DeleteDAG(ctx context.Context, wf *Workflow, dagID string) error {
 		if err := wf.Store.DeleteSignal(ctx, dagID, sig.Name); err != nil {
 			return fmt.Errorf("workflow: delete signal %s: %w", sig.Name, err)
 		}
+	}
+	// Before the meta, which goes last: a crash in between leaves a DAG
+	// without its input, which the next DeleteDAG finishes. An input left
+	// behind would make a resubmit of a pinned WithDAGID fail.
+	if err := wf.Store.DeleteInput(ctx, dagID); err != nil {
+		return fmt.Errorf("workflow: delete input: %w", err)
 	}
 	if err := wf.Store.DeleteMeta(ctx, dagID); err != nil {
 		if errors.Is(err, ErrDAGNotFound) {

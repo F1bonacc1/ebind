@@ -32,6 +32,7 @@ See `task/registry.go::Register` and `task/registry.go::Describe`.
 - `<dag_id>.meta` — DAG-level metadata (status, default policy, immutable Labels)
 - `<dag_id>.step.<step_id>` — StepRecord (fn name, unresolved Refs in args, deps, status, retry policy, and on failure `error_kind` + `error_message`)
 - `<dag_id>.result.<step_id>` — raw result bytes
+- `<dag_id>.input` — the DAG's input (`WithInput`), raw JSON; written only by the Submit batch, never changed (see "The DAG input" below)
 - `<dag_id>.signal.<base64url(name)>` — SignalRecord (raw name + payload + delivered_at); name is base64url-encoded ONLY in the key (arbitrary user text vs. KV charset + scan-collision safety) — never decode the key, the record carries the name
 - `_ebind.exclusive.=<base64url(key)>` — ExclusiveKeyRecord (raw key + the DAG that claimed it last + claimed_at); not per-DAG, see "Exclusive keys" below
 
@@ -112,6 +113,7 @@ workflow/
   matcher.go             BPMatcher (position × step|fn|label pattern, path.Match globs) + Key/Validate/Matches (pure); gate use in state.go bpArmed
   signal.go              external signals: Signal (deliver), ComputeSignals/ListSignalInfo (observability)
   exclusive.go           ExclusiveKey SubmitOption, claimExclusiveKeys (Submit's leader-read claim), LatestForKey, releaseExclusiveKeys (DeleteDAG)
+  input.go               WithInput, GetInput[T]/GetInputRaw (meta's InputSize decides), ContextDAG.Input; DefaultMaxInputBytes
   exit.go                ExitHandler/ExitOutcomeRef (#45): Submit rules (validateExitSteps), resolveExitOutcome, decideExit (meta CAS running→finalizing); gates in state.go (exitBlocks), driven by scheduler.go advanceExit
   hook.go                workflow.StepHook (implements worker.StepHook); done = status+result in one commit; persists error_kind+message on failure
   context.go             FromContext — dynamic step addition
@@ -131,7 +133,7 @@ cmd/ebctl/               operator CLI (cobra)
                          workflow via OpenFromNATS (open-only, never reconfigures);
                          matcher.go: shared --before|--after + --step|--fn|--label flags
                          (dag bp ls/wait/continue/release/resume/arm/disarm)
-  internal/commands/dag    dag ls/get/tree/step (get|result)/watch/cancel/rm
+  internal/commands/dag    dag ls/get/input/tree/step (get|result)/watch/cancel/rm
   internal/commands/dlq    dlq ls/show/watch/requeue/purge
   internal/commands/stream stream ls/info/consumer/peek/purge/rmmsg
   internal/format/         pretty/JSON Printer abstraction
@@ -155,12 +157,14 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/exit_state_test.go` (pure exit gate: not ready while any other step runs, decision after done/failed/cascade skip, cancel stragglers, final-status table, fence signal ignored, DAGs without exit handlers unchanged)
   - `workflow/exit_handler_test.go` (runs once after done/failed/cancel; Cancel of a paused DAG; Cancel after the decision; sweep repairs lost events and cancels stragglers; Cancel vs last completion, 200 rounds; Pause never holds it; dynamic rules; Submit validation; several handlers)
   - `workflow/terminal_guard_test.go` (late/contradictory completion reports leave terminal steps and final DAGs unchanged; finalize from stored steps; sweep finalizes a lost last completion; event Nak/Ack settlement)
+  - `workflow/input_test.go` (#46: round trip, encoded at `WithInput`, encode error and oversized input write nothing, counts toward `MaxSubmitBatch`, raw rerun, uncertain-commit retry, hook sees `InputSize`, a leftover input key is ignored, `ContextDAG.Input` incl. nil receiver, `DeleteDAG`, `Debug` prints size only)
   - `workflow/dynamic_finalize_test.go` (#62: a store whose `ListSteps` lists keys, then lets a step add a child and end, then reads values; step-added event, `maybeFinalize`, `decideExit` and the sweep's paused case never end the DAG with the child pending; `settledSteps`)
 - **Integration** — real in-process NATS via `embed.StartNode`:
-  - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete; exclusive key claims: stale claim writes nothing, takeover, CAS delete, no revision reuse after delete, takeover over a pinned ID's tombstones, key records never listed as DAGs)
+  - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, input contract (round trip, rejected create writes none, recreate after delete; Nats: a leftover input key conflicts, a `p.step.q` input never overwrites step `q.input` of `p`), 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete; exclusive key claims: stale claim writes nothing, takeover, CAS delete, no revision reuse after delete, takeover over a pinned ID's tombstones, key records never listed as DAGs)
   - `workflow/exclusive_nats_test.go` (Submit races on one key through NatsStore: first claim and takeover; delete + pinned resubmit)
   - `workflow/store_noresponders_test.go` (CreateDAG and CompleteStep retry `no responders` while the KV stream has no subjects, give up after `noRespondersRetryFor`, never retry an uncertain commit)
   - `workflow/dynamic_finalize_integration_test.go` (#62: chains of 30 dynamic steps, each adding the next, with and without an exit handler: every DAG ends done with every step done)
+  - `workflow/input_integration_test.go` (#46: a root and a dynamic step read the input from context, `DeleteDAG` removes the key, the input survives a server restart)
   - `workflow/exit_handler_integration_test.go` (Cancel while a step runs: the exit handler runs once after it, the DAG is finalizing meanwhile, the exclusive key is held until the DAG is final)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
   - `workflow/store_complete_test.go` (CompleteStep contract on Mem + Nats: commits both, stale writes neither, never creates, empty result, wakes WatchResult)
@@ -456,7 +460,7 @@ sees part of a DAG. Invariants:
 - **After the commit Submit returns nil.** Root dispatch runs on a detached
   context; a root whose enqueue fails goes back to pending (the scheduler and
   sweep only dispatch pending steps), and EventResumed wakes the scheduler.
-- **Limits.** Server `max_batch_size` (1000 messages) caps a DAG at 999 steps
+- **Limits.** Server `max_batch_size` (1000 messages) caps a DAG at 999 steps (998 with an input)
   (`Workflow.MaxSubmitBatch`, checked before hooks: `ErrDAGTooLarge`). At most
   50 open batches per stream: `429 too many inflight` is retried with backoff.
 - **Raw requests get no nats.go retries.** A batch is sent with core
@@ -583,6 +587,31 @@ result write between them left a `done` step with no result, and
 - A lost commit reply is `ErrSubmitUncertain`: the hook errors, the worker
   Naks, and the redelivery finds the step done (replay) or still running
   (commits again).
+
+### The DAG input: one more create-only record of the Submit batch
+`WithInput(v)` (#46) encodes `v` at `New` and Submit commits it as
+`<dag_id>.input` in the `CreateDAG` batch, after the steps (so step revisions
+stay `first+1..first+n` from the commit ack) and before the exclusive key
+claims. Invariants:
+- **Never in the meta.** The meta is rewritten on every status change and read
+  by every `ListDAGs`; only `DAGMeta.InputSize` lives there.
+- **The meta decides whether a DAG has an input** (`GetInputRaw`): `InputSize
+  == 0` is `ErrInputNotFound` without reading the key. An input key left by a
+  `DeleteDAG` older than #46 must not become the input of a pinned ID
+  resubmitted without one. `InputSize` is fixed at Submit, so a stale meta has
+  it right; only a missing meta is re-read from the leader.
+- **Create-only, never a plain put.** DAG IDs are not validated: the input key
+  of DAG `p.step.q` is the key of step `q.input` of DAG `p`. A leftover input
+  key therefore makes a pinned resubmit with an input fail (`ErrStaleRevision`).
+- **`NatsStore.GetInput` re-reads a miss from the leader**: a lagging replica
+  must never report a committed input as missing. The value never changes, so a
+  hit is never stale.
+- **`DeleteDAG` deletes the input before the meta** (meta last stays the rule).
+- `Workflow.MaxInputBytes` (default 256 KiB, `ErrInputTooLarge` before
+  anything is written); the input counts toward `MaxSubmitBatch`.
+- `WriteDebug` prints only the size: inputs carry personal data and debug
+  output ends up in logs. `DAGDebug.Input` and `ebctl dag input` carry the
+  bytes.
 
 ### Failed-step error message persistence
 On terminal failure the worker's `StepHook.OnStepFailed` writes both `error_kind` and `error_message` (the handler's `err.Error()`) into the step record, and carries them on the completion event so the scheduler's in-memory `MarkFailed` stays consistent. The message is truncated to `Workflow.MaxStepErrorBytes` (default `DefaultMaxStepErrorBytes` = 4096; **negative ⇒ store kind only**, the compliance opt-out). The step record is the durable, DAG-lifetime source for *why* a step failed (`ebctl dag step get`); the full untruncated `TaskError` also lives in `EBIND_DLQ` (7d) and `EBIND_RESP` (short). The hook persists the record *before* the DLQ publish, so a step showing `failed` always has its error available. Only terminal failures are recorded — mid-retry attempts write nothing (use `worker.Log` middleware to capture interim errors).

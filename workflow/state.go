@@ -91,6 +91,10 @@ type DAGMeta struct {
 	Outcome DAGStatus `json:"outcome,omitempty"`
 	// FinalizingAt is when the outcome was decided.
 	FinalizingAt time.Time `json:"finalizing_at,omitempty"`
+	// InputSize is the size in bytes of the DAG's input (WithInput), stored
+	// under its own key (GetInput); 0 when the DAG has none. Fixed at
+	// Submit.
+	InputSize int `json:"input_size,omitempty"`
 }
 
 // StepRecord is stored per-step (key: <dag_id>.step.<step_id>).

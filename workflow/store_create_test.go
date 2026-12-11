@@ -130,7 +130,126 @@ func runCreateDAGContract(t *testing.T, newStore func(t *testing.T) StateStore) 
 		}
 	})
 
+	runInputContract(t, newStore)
 	runExclusiveKeyContract(t, newStore)
+}
+
+// inputFixture is createFixture plus an input.
+func inputFixture(dagID, input string, stepIDs ...string) DAGCreate {
+	c := createFixture(dagID, stepIDs...)
+	c.Input = []byte(input)
+	c.Meta.InputSize = len(c.Input)
+	return c
+}
+
+func assertInput(t *testing.T, s StateStore, dagID, want string) {
+	t.Helper()
+	got, err := s.GetInput(context.Background(), dagID)
+	if err != nil {
+		t.Fatalf("GetInput(%s): %v", dagID, err)
+	}
+	if string(got) != want {
+		t.Errorf("GetInput(%s) = %s, want %s", dagID, got, want)
+	}
+}
+
+func assertNoInput(t *testing.T, s StateStore, dagID string) {
+	t.Helper()
+	if got, err := s.GetInput(context.Background(), dagID); !errors.Is(err, ErrInputNotFound) {
+		t.Errorf("GetInput(%s) = %q, %v; want ErrInputNotFound", dagID, got, err)
+	}
+}
+
+// runInputContract is part of runCreateDAGContract (#46).
+func runInputContract(t *testing.T, newStore func(t *testing.T) StateStore) {
+	t.Run("CreateDAG_Input_RoundTrips", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		const in = `{"user":"ann","n":3}`
+		revs, err := s.CreateDAG(ctx, inputFixture("d", in, "a", "b"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertInput(t, s, "d", in)
+		// The input does not shift the step revisions.
+		for id, rev := range revs {
+			rec := StepRecord{DAGID: "d", StepID: id, Status: StatusRunning}
+			if _, err := s.PutStep(ctx, "d", id, rec, rev); err != nil {
+				t.Errorf("CAS %s from create revision %d: %v", id, rev, err)
+			}
+		}
+		// Not a step, not a DAG.
+		if steps, err := s.ListSteps(ctx, "d"); err != nil || len(steps) != 2 {
+			t.Errorf("ListSteps = %d, %v; want 2", len(steps), err)
+		}
+		if dags, err := s.ListDAGs(ctx); err != nil || len(dags) != 1 {
+			t.Errorf("ListDAGs = %d, %v; want 1", len(dags), err)
+		}
+	})
+
+	t.Run("CreateDAG_NoInput", func(t *testing.T) {
+		s := newStore(t)
+		if _, err := s.CreateDAG(context.Background(), createFixture("d", "a")); err != nil {
+			t.Fatal(err)
+		}
+		assertNoInput(t, s, "d")
+		assertNoInput(t, s, "missing")
+	})
+
+	t.Run("CreateDAG_Input_Rejected_WritesNoInput", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		if err := s.PutMeta(ctx, "d", DAGMeta{ID: "d", Status: DAGStatusRunning}, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CreateDAG(ctx, inputFixture("d", `"x"`, "a")); !errors.Is(err, ErrStaleRevision) {
+			t.Fatalf("got %v, want ErrStaleRevision", err)
+		}
+		assertNoInput(t, s, "d")
+	})
+
+	t.Run("DeleteInput_Idempotent", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		if _, err := s.CreateDAG(ctx, inputFixture("d", `1`, "a")); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 2; i++ {
+			if err := s.DeleteInput(ctx, "d"); err != nil {
+				t.Fatalf("DeleteInput #%d: %v", i+1, err)
+			}
+			assertNoInput(t, s, "d")
+		}
+		if err := s.DeleteInput(ctx, "never"); err != nil {
+			t.Errorf("DeleteInput of a DAG without input: %v", err)
+		}
+	})
+
+	t.Run("CreateDAG_Input_AfterDelete_Recreates", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		if _, err := s.CreateDAG(ctx, inputFixture("d", `"first"`, "a")); err != nil {
+			t.Fatal(err)
+		}
+		if err := DeleteDAG(ctx, &Workflow{Store: s}, "d"); err != nil {
+			t.Fatal(err)
+		}
+		assertNoInput(t, s, "d")
+		// A pinned ID resubmitted after DeleteDAG: the input's tombstone
+		// counts as absent, like the meta's and the steps'.
+		if _, err := s.CreateDAG(ctx, inputFixture("d", `"second"`, "a")); err != nil {
+			t.Fatalf("recreate after delete: %v", err)
+		}
+		assertInput(t, s, "d", `"second"`)
+		if err := DeleteDAG(ctx, &Workflow{Store: s}, "d"); err != nil {
+			t.Fatal(err)
+		}
+		// Recreated without an input: none.
+		if _, err := s.CreateDAG(ctx, createFixture("d", "a")); err != nil {
+			t.Fatalf("recreate without input: %v", err)
+		}
+		assertNoInput(t, s, "d")
+	})
 }
 
 // claimFixture is createFixture plus a claim on key at expectedRev.
@@ -521,5 +640,38 @@ func TestKVStreamConfig_MatchesCreateKeyValue(t *testing.T) {
 	}
 	if _, err := kv.Create(ctx, "k", []byte("v")); err != nil {
 		t.Fatalf("KV create on hand-built bucket: %v", err)
+	}
+}
+
+// An input key left behind (by a DeleteDAG older than #46) is a live key:
+// a create with an input conflicts on it rather than overwriting it.
+func TestNatsStore_CreateDAG_Input_LeftoverConflicts(t *testing.T) {
+	s := newTestNatsStore(t)
+	ctx := context.Background()
+	if _, err := s.kv.Put(ctx, inputKey("d"), []byte(`"old"`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateDAG(ctx, inputFixture("d", `"new"`, "a")); !errors.Is(err, ErrStaleRevision) {
+		t.Fatalf("got %v, want ErrStaleRevision", err)
+	}
+	assertAbsent(t, s, "d", "a")
+	assertInput(t, s, "d", `"old"`)
+}
+
+// DAG IDs are not validated, so DAG "p.step.q" has input key
+// "p.step.q.input", the key of step "q.input" of DAG "p". The create-only
+// input write turns that collision into a conflict, never an overwrite.
+func TestNatsStore_CreateDAG_Input_IDCollisionNeverOverwritesStep(t *testing.T) {
+	s := newTestNatsStore(t)
+	ctx := context.Background()
+	if _, err := s.CreateDAG(ctx, createFixture("p", "q.input")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateDAG(ctx, inputFixture("p.step.q", `"x"`, "a")); !errors.Is(err, ErrStaleRevision) {
+		t.Fatalf("got %v, want ErrStaleRevision", err)
+	}
+	rec, _, err := s.GetStep(ctx, "p", "q.input")
+	if err != nil || rec.StepID != "q.input" || rec.FnName != "f" {
+		t.Errorf("step p/q.input = %+v, %v; want it unchanged", rec, err)
 	}
 }
