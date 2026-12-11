@@ -338,7 +338,17 @@ func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool)
 	t.Fatalf("timed out after %s waiting for %s", timeout, desc)
 }
 
+// statusReadTimeout bounds each status read of a poll loop. A KV get waits
+// for the caller's deadline when it has one (nats.go adds its own 5s default
+// only to a context without a deadline), so a reply lost while a node is
+// killed blocked the read until the phase's context expired, minutes later,
+// and the wait failed with the DAG long finished (nightly flake of
+// TestExitHandlerSurvivesLeaderKill). Capped, a lost reply costs one poll.
+const statusReadTimeout = 5 * time.Second
+
 func (h *harness) stepStatus(ctx context.Context, dagID, stepID string) workflow.StepStatus {
+	ctx, cancel := context.WithTimeout(ctx, statusReadTimeout)
+	defer cancel()
 	rec, _, err := h.wf.Store.GetStep(ctx, dagID, stepID)
 	if err != nil {
 		return ""
@@ -347,11 +357,45 @@ func (h *harness) stepStatus(ctx context.Context, dagID, stepID string) workflow
 }
 
 func (h *harness) dagStatus(ctx context.Context, dagID string) workflow.DAGStatus {
+	ctx, cancel := context.WithTimeout(ctx, statusReadTimeout)
+	defer cancel()
 	meta, _, err := h.wf.Store.GetMeta(ctx, dagID)
 	if err != nil {
 		return ""
 	}
 	return meta.Status
+}
+
+// waitDAGStatus polls until dagID's status is want. On timeout it logs the
+// DAG before failing, so a real stall shows which step is stuck.
+func (h *harness) waitDAGStatus(t *testing.T, ctx context.Context, timeout time.Duration, dagID string, want workflow.DAGStatus) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if h.dagStatus(ctx, dagID) == want {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Log(h.describeDAG(dagID))
+	t.Fatalf("timed out after %s waiting for DAG %s to be %s", timeout, dagID, want)
+}
+
+// describeDAG renders a DAG for a failure message: its status as the stream
+// leader holds it (a direct get can lag) and workflow.DebugPrint's view.
+func (h *harness) describeDAG(dagID string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var b strings.Builder
+	if meta, _, err := h.wf.Store.GetMetaLatest(ctx, dagID); err != nil {
+		fmt.Fprintf(&b, "DAG %s: leader meta read failed: %v\n", dagID, err)
+	} else {
+		fmt.Fprintf(&b, "DAG %s: leader meta status=%s outcome=%s\n", dagID, meta.Status, meta.Outcome)
+	}
+	if err := workflow.DebugPrint(ctx, h.wf, dagID, &b); err != nil {
+		fmt.Fprintf(&b, "DebugPrint failed: %v\n", err)
+	}
+	return b.String()
 }
 
 // enqueueWithRetry retries client.Enqueue across transient publish failures —

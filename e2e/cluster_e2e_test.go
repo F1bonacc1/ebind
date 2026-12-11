@@ -315,9 +315,7 @@ func TestClusterE2E(t *testing.T) {
 		// the pre-Pause meta. Poll until the CAS write is visible. `pausing` is
 		// pinned for the whole window: gate2 is still held below, so g2 stays
 		// in flight and the DAG cannot drain to `paused` until we release it.
-		waitFor(t, 30*time.Second, "DAG pausing", func() bool {
-			return h.dagStatus(pctx, longDAG) == workflow.DAGStatusPausing
-		})
+		h.waitDAGStatus(t, pctx, 30*time.Second, longDAG, workflow.DAGStatusPausing)
 		// Same relaxed read: fencePendingSteps CAS-wrote Held=true on these
 		// records just before the meta write. Held is monotonic until Resume.
 		for _, id := range []string{"g3", "dynp", "final"} {
@@ -329,9 +327,7 @@ func TestClusterE2E(t *testing.T) {
 
 		// Drain: g2 finishes, DAG auto-transitions pausing → paused.
 		gate2.Release()
-		waitFor(t, 30*time.Second, "DAG paused", func() bool {
-			return h.dagStatus(ctx, longDAG) == workflow.DAGStatusPaused
-		})
+		h.waitDAGStatus(t, ctx, 30*time.Second, longDAG, workflow.DAGStatusPaused)
 
 		// Nothing new may start while paused: g3 stays pending+held.
 		time.Sleep(1500 * time.Millisecond)
@@ -346,9 +342,7 @@ func TestClusterE2E(t *testing.T) {
 		if err := workflow.Resume(pctx, h.wf, longDAG); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, 30*time.Second, "DAG running after Resume", func() bool {
-			return h.dagStatus(ctx, longDAG) == workflow.DAGStatusRunning
-		})
+		h.waitDAGStatus(t, ctx, 30*time.Second, longDAG, workflow.DAGStatusRunning)
 
 		// Resume re-enqueues the held ready steps: g3 dispatches...
 		select {
@@ -462,9 +456,7 @@ func TestClusterE2E(t *testing.T) {
 		if _, err := workflow.Await[int](pctx, h.wf, "e2e-fail", down); !errors.Is(err, workflow.ErrStepSkipped) {
 			t.Fatalf("down await: got %v, want ErrStepSkipped", err)
 		}
-		waitFor(t, 30*time.Second, "fail DAG finalized", func() bool {
-			return h.dagStatus(ctx, "e2e-fail") == workflow.DAGStatusFailed
-		})
+		h.waitDAGStatus(t, ctx, 30*time.Second, "e2e-fail", workflow.DAGStatusFailed)
 		if n := exhaustAttempts.Load(); n < 3 {
 			t.Errorf("exhaust attempts: got %d, want >= 3", n)
 		}
@@ -493,9 +485,7 @@ func TestClusterE2E(t *testing.T) {
 		}
 		// dagStatus is a relaxed direct get — a lagging replica can still
 		// serve the pre-Cancel meta. Poll until the CAS write is visible.
-		waitFor(t, 30*time.Second, "DAG canceled", func() bool {
-			return h.dagStatus(pctx, "e2e-cancel") == workflow.DAGStatusCanceled
-		})
+		h.waitDAGStatus(t, pctx, 30*time.Second, "e2e-cancel", workflow.DAGStatusCanceled)
 		if _, err := workflow.Await[string](pctx, h.wf, "e2e-cancel", dep); !errors.Is(err, workflow.ErrStepCanceled) {
 			t.Fatalf("dep await: got %v, want ErrStepCanceled", err)
 		}
@@ -513,9 +503,7 @@ func TestClusterE2E(t *testing.T) {
 		if got, err := workflow.Await[int](pctx, h.wf, "e2e-delete", one); err != nil || got != 2 {
 			t.Fatalf("delete-DAG step: got %d, %v; want 2", got, err)
 		}
-		waitFor(t, 30*time.Second, "delete DAG finalized", func() bool {
-			return h.dagStatus(ctx, "e2e-delete") == workflow.DAGStatusDone
-		})
+		h.waitDAGStatus(t, ctx, 30*time.Second, "e2e-delete", workflow.DAGStatusDone)
 		if err := workflow.DeleteDAG(pctx, h.wf, "e2e-delete"); err != nil {
 			t.Fatal(err)
 		}
@@ -615,9 +603,7 @@ func TestClusterE2E(t *testing.T) {
 		if got, err := workflow.AwaitByID[int](pctx, h.wf, "e2e-bp", "dep2"); err != nil || got != 40 {
 			t.Fatalf("dep2: got %d, %v; want 40 (real upstream result, not default)", got, err)
 		}
-		waitFor(t, 30*time.Second, "bp DAG done", func() bool {
-			return h.dagStatus(ctx, "e2e-bp") == workflow.DAGStatusDone
-		})
+		h.waitDAGStatus(t, ctx, 30*time.Second, "e2e-bp", workflow.DAGStatusDone)
 
 		// Restore the full cluster for the final verification phase.
 		if err := h.cluster.RestartNode(victim); err != nil {
@@ -709,9 +695,7 @@ func TestClusterE2E(t *testing.T) {
 		if got, err := workflow.AwaitByID[int](pctx, h.wf, id, "tail"); err != nil || got != 11 {
 			t.Fatalf("tail: got %d, %v; want 11", got, err)
 		}
-		waitFor(t, 30*time.Second, "runtime-bp DAG done", func() bool {
-			return h.dagStatus(ctx, id) == workflow.DAGStatusDone
-		})
+		h.waitDAGStatus(t, ctx, 30*time.Second, id, workflow.DAGStatusDone)
 	})
 
 	phase("08_FinalVerification", func(t *testing.T) {
@@ -723,9 +707,7 @@ func TestClusterE2E(t *testing.T) {
 		h.waitStreamLeadersSettled(t, 30*time.Second)
 
 		// The long DAG finalizes done: opt is the only failure and it's optional.
-		waitFor(t, 60*time.Second, "long DAG done", func() bool {
-			return h.dagStatus(ctx, longDAG) == workflow.DAGStatusDone
-		})
+		h.waitDAGStatus(t, ctx, 60*time.Second, longDAG, workflow.DAGStatusDone)
 		dbg, err := workflow.Debug(pctx, h.wf, longDAG)
 		if err != nil {
 			t.Fatal(err)
