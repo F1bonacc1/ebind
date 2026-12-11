@@ -215,7 +215,9 @@ func (s *Scheduler) sweep(ctx context.Context) error {
 			// D-17: Auto-finalize if all steps are terminal (repair-only —
 			// the primary path is finalizeDAG in the event pipeline).
 			// Can't use state.Terminal() here: it returns (running,false)
-			// when meta is paused (by design). Check steps directly.
+			// when meta is paused (by design). Check steps directly, then
+			// decide from a settled read (#62): a step in flight when the
+			// DAG paused can add a step and end while loadState reads.
 			state, err := s.loadState(ctx, dag.ID)
 			if err != nil {
 				continue
@@ -223,15 +225,9 @@ func (s *Scheduler) sweep(ctx context.Context) error {
 			if !state.AllStepsTerminal() {
 				continue // not all terminal — skip (zero CPU per D-18)
 			}
-			meta, rev, err := s.wf.Store.GetMeta(ctx, dag.ID)
-			if err != nil {
-				continue
-			}
-			if meta.Status != DAGStatusPaused {
-				continue
-			}
-			meta.Status = state.DeriveFinalStatus()
-			_ = s.wf.Store.PutMeta(ctx, dag.ID, meta, rev)
+			s.mu.Lock()
+			_ = s.finalizeStored(ctx, dag.ID) // CAS; benign fail on race
+			s.mu.Unlock()
 
 		default:
 			continue // done/failed/canceled — existing behavior
@@ -705,26 +701,88 @@ func (s *Scheduler) releaseOrphanedHolds(ctx context.Context, dagID string, stat
 	return released
 }
 
-// finalizeDAG transitions the DAG to its final status (done/failed) using
-// AllStepsTerminal + DeriveFinalStatus. Reads fresh meta for CAS safety.
+// finalizeDAG transitions a running or paused DAG to its final status
+// (done/failed) once every step is terminal. state is only a cheap pre-check:
+// like maybeFinalize, the decision is made from a settled read of the stored
+// step records (finalizeStored), never from the caller's in-memory copy. That
+// copy comes from a step list that can miss a dynamic step added while it
+// was read (#62).
 func (s *Scheduler) finalizeDAG(ctx context.Context, state *DAGState) error {
 	if state.hasExitHandlers() {
 		// Final only from finalizing, decided from stored records.
 		return s.maybeFinalize(ctx, state)
 	}
-	finalStatus := state.DeriveFinalStatus()
-	meta, rev, err := s.wf.Store.GetMeta(ctx, state.Meta.ID)
+	if !state.AllStepsTerminal() {
+		return nil
+	}
+	return s.finalizeStored(ctx, state.Meta.ID)
+}
+
+// finalizeStored writes the final status of a running or paused DAG without
+// exit handlers when every stored step is terminal, deciding from a settled
+// read (settledSteps).
+func (s *Scheduler) finalizeStored(ctx context.Context, dagID string) error {
+	meta, rev, err := s.wf.Store.GetMeta(ctx, dagID)
 	if err != nil {
 		return err
 	}
-	if meta.Status == DAGStatusDone || meta.Status == DAGStatusFailed || meta.Status == DAGStatusCanceled {
-		return nil // already finalized
+	if meta.Status != DAGStatusRunning && meta.Status != DAGStatusPaused {
+		return nil // final already, or pausing/finalizing: not ours
 	}
-	if meta.Status == DAGStatusRunning || meta.Status == DAGStatusPaused {
-		meta.Status = finalStatus
-		return s.wf.Store.PutMeta(ctx, state.Meta.ID, meta, rev)
+	steps, settled, err := settledSteps(ctx, s.wf.Store, dagID)
+	if err != nil || !settled {
+		return err
 	}
-	return nil
+	fresh := &DAGState{Meta: meta, Steps: make(map[string]StepRecord, len(steps))}
+	for _, rec := range steps {
+		fresh.Steps[rec.StepID] = rec
+	}
+	if fresh.hasExitHandlers() || !fresh.AllStepsTerminal() {
+		return nil
+	}
+	meta.Status = fresh.DeriveFinalStatus()
+	return s.wf.Store.PutMeta(ctx, dagID, meta, rev)
+}
+
+// settledSteps reads a DAG's step records for a decision that ends the DAG's
+// body (finalize, the exit-handler outcome). settled is false when a step was
+// added while the records were read: the caller must then decide nothing now.
+// The step-added and completion events of that step's parent are published
+// after both writes, so their handling (or the sweep) decides later.
+//
+// ListSteps is not a snapshot. NatsStore lists the keys, then gets each
+// value, so a running step can add a dynamic step and end in between: the
+// list has no new step and shows its parent done, and every step looks
+// terminal (#62). A second ListSteps closes that gap, because:
+//   - step records are only added while a DAG runs (DeleteDAG aside);
+//   - a dynamic step is created before its parent is written done (the
+//     handler adds it, the hook writes done after the handler returns);
+//   - so a parent the first read shows done had its child stored before that
+//     value read, and the second read, which lists keys after it, has the
+//     child. A child missing from the first read is then a step it lacks.
+//
+// The decision uses the first read's records. Compare whole reads, not key
+// lists: on NatsStore a deleted step key stays listed as a tombstone subject
+// (a pinned DAG ID resubmitted after DeleteDAG), and ListSteps skips it.
+func settledSteps(ctx context.Context, store StateStore, dagID string) ([]StepRecord, bool, error) {
+	steps, err := store.ListSteps(ctx, dagID)
+	if err != nil {
+		return nil, false, err
+	}
+	again, err := store.ListSteps(ctx, dagID)
+	if err != nil {
+		return nil, false, err
+	}
+	seen := make(map[string]struct{}, len(steps))
+	for _, rec := range steps {
+		seen[rec.StepID] = struct{}{}
+	}
+	for _, rec := range again {
+		if _, ok := seen[rec.StepID]; !ok {
+			return steps, false, nil
+		}
+	}
+	return steps, true, nil
 }
 
 // maybeFinalize writes the DAG's final status (done or failed) when every step
@@ -739,7 +797,9 @@ func (s *Scheduler) finalizeDAG(ctx context.Context, state *DAGState) error {
 // caller's in-memory copy: that copy can hold a stale cascade skip of a step
 // that is actually done. A read that lags our own writes shows a step as not
 // terminal yet, never as a wrong terminal status, so the worst case is no
-// finalization here; the sweep finalizes the DAG on its next pass.
+// finalization here; the sweep finalizes the DAG on its next pass. The read
+// is a settled one (settledSteps): a step list can also miss a dynamic step
+// added while it was read.
 func (s *Scheduler) maybeFinalize(ctx context.Context, state *DAGState) error {
 	if _, done := state.Terminal(); !done {
 		return nil
@@ -751,8 +811,8 @@ func (s *Scheduler) maybeFinalize(ctx context.Context, state *DAGState) error {
 	if meta.Status != DAGStatusRunning && meta.Status != DAGStatusFinalizing {
 		return nil
 	}
-	steps, err := s.wf.Store.ListSteps(ctx, state.Meta.ID)
-	if err != nil {
+	steps, settled, err := settledSteps(ctx, s.wf.Store, state.Meta.ID)
+	if err != nil || !settled {
 		return err
 	}
 	fresh := &DAGState{Meta: meta, Steps: make(map[string]StepRecord, len(steps))}
