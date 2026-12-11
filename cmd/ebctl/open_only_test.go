@@ -51,6 +51,32 @@ func streamConfig(t *testing.T, ctx context.Context, js jetstream.JetStream, nam
 	return info.Config
 }
 
+// provisionWithRetry provisions the workflow the way a worker does, retrying
+// short attempts as a process supervisor would. Right after a cluster starts,
+// its raft groups are still being placed, and a JetStream API request can lose
+// its reply; under a context with a deadline nats.go then waits out that whole
+// deadline instead of its 5s default. One 30s attempt therefore failed under
+// CI load (create/open KV: context deadline exceeded). The e2e harness's
+// setupRetry and TestBucketStartupRace show the same first-attempt failures.
+// Provisioning is create-or-open, so a retry is safe.
+func provisionWithRetry(t *testing.T, nc *nats.Conn, replicas int) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err := workflow.NewFromNATS(ctx, nc, replicas)
+		cancel()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("provision workflow at R=%d: %v", replicas, err)
+		}
+		t.Logf("provision workflow at R=%d failed, retrying: %v", replicas, err)
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 // TestWorkflowOpen_ClusterKeepsReplicas is the regression test for ebctl
 // scaling an R=3 deployment down to R=1: opening the workflow from ebctl used
 // create-or-update with ebctl's default --replicas 1.
@@ -73,13 +99,11 @@ func TestWorkflowOpen_ClusterKeepsReplicas(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The worker side owns the deployment and provisions it at R=3.
+	provisionWithRetry(t, nc, 3)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	// The worker side owns the deployment and provisions it at R=3.
-	if _, err := workflow.NewFromNATS(ctx, nc, 3); err != nil {
-		t.Fatalf("provision workflow at R=3: %v", err)
-	}
-
 	c := bareCtx(t, nc, js)
 	if _, err := c.Workflow(ctx); err != nil {
 		t.Fatalf("ebctl open workflow: %v", err)
