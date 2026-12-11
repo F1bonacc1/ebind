@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/f1bonacc1/ebind/task"
@@ -46,6 +47,9 @@ type ContextDAG struct {
 	parentStep string
 	target     string
 	workerID   string
+
+	inputMu sync.Mutex
+	input   json.RawMessage // the DAG's input, once Input has read it
 }
 
 // Step adds a new step to the current DAG. The new step implicitly depends on

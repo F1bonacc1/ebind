@@ -71,8 +71,8 @@ type batchAck struct {
 }
 
 // CreateDAG implements StateStore with one atomic batch: the meta, then every
-// step record, each create-only, then each exclusive key claim, expected at
-// its claim's revision. Step revisions are derived from the commit ack: a
+// step record, then the input, each create-only, then each exclusive key
+// claim, expected at its claim's revision. Step revisions are derived from the commit ack: a
 // batch is stored as consecutive sequences ending at the ack's seq.
 func (s *NatsStore) CreateDAG(ctx context.Context, c DAGCreate) (map[string]uint64, error) {
 	dagID := c.Meta.ID
@@ -88,6 +88,13 @@ func (s *NatsStore) CreateDAG(ctx context.Context, c DAGCreate) (map[string]uint
 			return nil, err
 		}
 		msgs = append(msgs, batchMsg{key: stepKey(dagID, rec.StepID), data: data})
+	}
+	if c.Input != nil {
+		// After the steps, so the step revisions stay first+1..first+n.
+		// Create-only like the steps: DAG IDs are not validated, so the
+		// input key of DAG "p.step.q" is the key of step "q.input" of DAG
+		// "p", and a plain put could overwrite that step.
+		msgs = append(msgs, batchMsg{key: inputKey(dagID), data: c.Input})
 	}
 	for _, c := range c.Claims {
 		data, err := json.Marshal(c.Record)

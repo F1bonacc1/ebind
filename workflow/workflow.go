@@ -35,12 +35,19 @@ type Workflow struct {
 	// message always remains available in the DLQ entry and the response stream.
 	MaxStepErrorBytes int
 
-	// MaxSubmitBatch is the most records one Submit may commit: the meta plus
-	// one per step, all in a single atomic batch. A larger DAG fails with
+	// MaxSubmitBatch is the most records one Submit may commit: the meta,
+	// one per step, the input (WithInput) and one per exclusive key, all in
+	// a single atomic batch. A larger DAG fails with
 	// ErrDAGTooLarge before anything is written. 0 ⇒ DefaultMaxSubmitBatch.
 	// Raising it only helps if the NATS server's max_batch_size (JetStream
 	// limits) is raised as well.
 	MaxSubmitBatch int
+
+	// MaxInputBytes bounds the JSON size of a DAG's input (WithInput). A
+	// larger input fails Submit with ErrInputTooLarge before anything is
+	// written. 0 ⇒ DefaultMaxInputBytes. Raising it past the NATS server's
+	// max_payload (1 MiB by default) only moves the failure to the commit.
+	MaxInputBytes int
 
 	// EventRetryWindow bounds how long the scheduler redelivers an event whose
 	// handling keeps failing (a store or enqueue error, typically during a

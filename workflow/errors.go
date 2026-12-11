@@ -47,6 +47,14 @@ var ErrInvalidStepID = errors.New("workflow: invalid step ID")
 // was called with a name that is not [A-Za-z0-9_=-]+.
 var ErrInvalidScopeName = errors.New("workflow: invalid scope name")
 
+// ErrInputNotFound is returned by GetInput, GetInputRaw and ContextDAG.Input
+// for a DAG submitted without WithInput.
+var ErrInputNotFound = errors.New("workflow: DAG has no input")
+
+// ErrInputTooLarge is returned (wrapped) by DAG.Submit, before anything is
+// written, when the WithInput value exceeds Workflow.MaxInputBytes.
+var ErrInputTooLarge = errors.New("workflow: DAG input too large")
+
 // ErrStaleRevision is returned by stores when a CAS operation finds a newer revision.
 var ErrStaleRevision = errors.New("workflow: stale revision")
 

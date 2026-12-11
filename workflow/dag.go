@@ -153,6 +153,7 @@ type DAG struct {
 	inFlight      bool       // a Submit is running
 	submitID      string     // DAGMeta.SubmitID, kept across Submit retries
 	buildErr      error      // first error recorded while building (Scope); returned by Submit
+	input         []byte     // WithInput, as JSON; nil for none
 }
 
 // New constructs an empty DAG. Build it with Step() then Submit().
@@ -470,9 +471,19 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		d.mu.Unlock()
 		return fmt.Errorf("workflow: DAG has no steps")
 	}
-	if limit := wf.maxSubmitBatch(); len(d.steps)+1 > limit {
+	if limit := wf.maxInputBytes(); len(d.input) > limit {
 		d.mu.Unlock()
-		return fmt.Errorf("%w: %d steps plus the meta exceed the limit of %d records (Workflow.MaxSubmitBatch)",
+		return fmt.Errorf("%w: %d bytes exceed the limit of %d (Workflow.MaxInputBytes)",
+			ErrInputTooLarge, len(d.input), limit)
+	}
+	input := d.input
+	fixed := 1 // the meta
+	if input != nil {
+		fixed++ // the input
+	}
+	if limit := wf.maxSubmitBatch(); len(d.steps)+fixed > limit {
+		d.mu.Unlock()
+		return fmt.Errorf("%w: %d steps plus the meta and input exceed the limit of %d records (Workflow.MaxSubmitBatch)",
 			ErrDAGTooLarge, len(d.steps), limit)
 	}
 	for _, s := range d.steps {
@@ -514,7 +525,7 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 	// after the caller's. A hook error leaves the DAG unsubmitted (and
 	// resubmittable) with nothing persisted.
 	now := time.Now().UTC()
-	provisional := DAGMeta{ID: d.id, CreatedAt: now, DefaultPolicy: d.defaultPolicy, Labels: labels}
+	provisional := DAGMeta{ID: d.id, CreatedAt: now, DefaultPolicy: d.defaultPolicy, Labels: labels, InputSize: len(input)}
 	all := slices.Clone(opts)
 	for _, h := range wf.submitHookList() {
 		more, err := h(ctx, cloneMetaForHook(provisional))
@@ -539,8 +550,8 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 	if err != nil {
 		return err
 	}
-	if limit := wf.maxSubmitBatch(); len(d.steps)+1+len(keys) > limit {
-		return fmt.Errorf("%w: %d steps, the meta and %d exclusive keys exceed the limit of %d records (Workflow.MaxSubmitBatch)",
+	if limit := wf.maxSubmitBatch(); len(d.steps)+fixed+len(keys) > limit {
+		return fmt.Errorf("%w: %d steps, the meta and input and %d exclusive keys exceed the limit of %d records (Workflow.MaxSubmitBatch)",
 			ErrDAGTooLarge, len(d.steps), len(keys), limit)
 	}
 
@@ -576,6 +587,7 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		Labels:        labels,
 		SubmitID:      submitID,
 		ExclusiveKeys: keys,
+		InputSize:     len(input),
 	}
 	if so.startPaused {
 		meta.Status = DAGStatusPaused
@@ -643,7 +655,7 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 		if err != nil {
 			return err
 		}
-		revs, err = wf.Store.CreateDAG(ctx, DAGCreate{Meta: meta, Steps: ordered, Claims: claims})
+		revs, err = wf.Store.CreateDAG(ctx, DAGCreate{Meta: meta, Steps: ordered, Input: input, Claims: claims})
 		if errors.Is(err, ErrStaleRevision) {
 			// The DAG ID is taken, or a key changed since it was read. If
 			// the DAG is this *DAG's own earlier commit (its reply was

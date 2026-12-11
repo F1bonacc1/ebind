@@ -40,10 +40,11 @@ type StateStore interface {
 	// already fenced (see ArmBreakpoints), and for read-modify-write of meta.
 	GetMetaLatest(ctx context.Context, dagID string) (DAGMeta, uint64, error)
 	PutMeta(ctx context.Context, dagID string, meta DAGMeta, expectedRev uint64) error
-	// CreateDAG creates a DAG's meta, all of its step records and its
-	// exclusive key claims in one atomic commit: either every record
-	// becomes visible or none does. Every meta and step key must be absent
-	// (a deleted key counts as absent), and every claimed exclusive key must
+	// CreateDAG creates a DAG's meta, all of its step records, its input
+	// (if any) and its exclusive key claims in one atomic commit: either
+	// every record becomes visible or none does. Every meta, step and input
+	// key must be absent (a deleted key counts as absent), and every
+	// claimed exclusive key must
 	// be at its claim's ExpectedRev; otherwise it returns ErrStaleRevision
 	// and writes nothing. On success it returns the revision of each created
 	// step record, keyed by step ID, so the caller can CAS-update them
@@ -53,6 +54,16 @@ type StateStore interface {
 	// hold. ErrSubmitUncertain means the commit was sent but its outcome is
 	// unknown (the reply was lost): the records may or may not exist.
 	CreateDAG(ctx context.Context, c DAGCreate) (map[string]uint64, error)
+	// GetInput returns the input a DAG was submitted with (WithInput), or
+	// ErrInputNotFound when there is none: the DAG was submitted without
+	// one, or does not exist. Only CreateDAG writes an input, and it never
+	// changes, so a value read is never stale; a store that may answer a
+	// read from a lagging replica must not report a committed input as
+	// missing (NatsStore re-reads a miss from the stream leader).
+	GetInput(ctx context.Context, dagID string) ([]byte, error)
+	// DeleteInput removes a DAG's input. A missing input is not an error.
+	DeleteInput(ctx context.Context, dagID string) error
+
 	// ListDAGs enumerates all stored DAG meta records. Used by the scheduler's
 	// sweep on leader acquisition to find stranded ready steps across all running DAGs.
 	ListDAGs(ctx context.Context) ([]DAGMeta, error)
@@ -102,10 +113,12 @@ type StateStore interface {
 }
 
 // DAGCreate is what StateStore.CreateDAG commits: a new DAG's meta, its
-// step records and its exclusive key claims.
+// step records, its input and its exclusive key claims.
 type DAGCreate struct {
-	Meta   DAGMeta
-	Steps  []StepRecord
+	Meta  DAGMeta
+	Steps []StepRecord
+	// Input is the DAG's input as JSON (WithInput); nil for none.
+	Input  []byte
 	Claims []ExclusiveClaim
 }
 

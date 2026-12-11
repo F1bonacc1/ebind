@@ -17,6 +17,7 @@ type MemStore struct {
 	signals  map[string]map[string]SignalRecord // dagID → signal name → record
 	dagWatch map[string][]*memDAGWatcher        // dagID → WatchDAG subscribers
 	excl     map[string]memExclEntry            // exclusive key → record
+	inputs   map[string][]byte                  // dagID → input JSON
 	exclSeq  uint64                             // last exclusive key revision: never reused, like a stream sequence
 }
 
@@ -54,6 +55,7 @@ func NewMemStore() *MemStore {
 		signals:  map[string]map[string]SignalRecord{},
 		dagWatch: map[string][]*memDAGWatcher{},
 		excl:     map[string]memExclEntry{},
+		inputs:   map[string][]byte{},
 	}
 }
 
@@ -230,6 +232,9 @@ func (s *MemStore) CreateDAG(_ context.Context, c DAGCreate) (map[string]uint64,
 	if _, exists := s.metas[dagID]; exists {
 		return nil, ErrStaleRevision
 	}
+	if _, exists := s.inputs[dagID]; exists && c.Input != nil {
+		return nil, ErrStaleRevision
+	}
 	bucket := s.steps[dagID]
 	seen := make(map[string]bool, len(c.Steps))
 	for _, rec := range c.Steps {
@@ -256,11 +261,31 @@ func (s *MemStore) CreateDAG(_ context.Context, c DAGCreate) (map[string]uint64,
 		revs[rec.StepID] = 1
 		s.notifyLocked(dagID, DAGChange{Step: &rec})
 	}
+	if c.Input != nil {
+		s.inputs[dagID] = append([]byte(nil), c.Input...)
+	}
 	for _, c := range c.Claims {
 		s.exclSeq++
 		s.excl[c.Record.Key] = memExclEntry{rec: c.Record, rev: s.exclSeq}
 	}
 	return revs, nil
+}
+
+func (s *MemStore) GetInput(_ context.Context, dagID string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, ok := s.inputs[dagID]
+	if !ok {
+		return nil, ErrInputNotFound
+	}
+	return append([]byte(nil), data...), nil
+}
+
+func (s *MemStore) DeleteInput(_ context.Context, dagID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inputs, dagID)
+	return nil
 }
 
 func (s *MemStore) GetExclusiveKey(_ context.Context, key string) (ExclusiveKeyRecord, uint64, error) {

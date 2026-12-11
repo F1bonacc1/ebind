@@ -14,6 +14,7 @@ func NewCmd(c *cli.Context) *cobra.Command {
 	}
 	cmd.AddCommand(newLsCmd(c))
 	cmd.AddCommand(newGetCmd(c))
+	cmd.AddCommand(newInputCmd(c))
 	cmd.AddCommand(newTreeCmd(c))
 	cmd.AddCommand(newCancelCmd(c))
 	cmd.AddCommand(newPauseCmd(c))
