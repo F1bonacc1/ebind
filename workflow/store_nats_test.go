@@ -13,7 +13,7 @@ import (
 	"github.com/f1bonacc1/ebind/embed"
 )
 
-func newTestNatsStore(t *testing.T) *NatsStore {
+func newTestNatsStore(t testing.TB) *NatsStore {
 	t.Helper()
 	node, err := embed.StartNode(embed.NodeConfig{
 		ServerName: "store-" + t.Name(),

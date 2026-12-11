@@ -52,20 +52,14 @@ type StepBlocker struct {
 
 // Debug returns a structured snapshot of the given DAG. Safe to call from any
 // process that can reach the StateStore — it's a read-only operation.
-// Returns ErrDAGNotFound if the DAG's meta key is missing.
+// Returns ErrDAGNotFound if the DAG's meta key is missing. The meta, steps
+// and signals come from one Snapshot.
 func Debug(ctx context.Context, wf *Workflow, dagID string) (DAGDebug, error) {
-	meta, _, err := wf.Store.GetMeta(ctx, dagID)
+	snap, err := Snapshot(ctx, wf, dagID)
 	if err != nil {
 		return DAGDebug{}, err
 	}
-	steps, err := wf.Store.ListSteps(ctx, dagID)
-	if err != nil {
-		return DAGDebug{}, err
-	}
-	sigs, err := wf.Store.ListSignals(ctx, dagID)
-	if err != nil {
-		return DAGDebug{}, err
-	}
+	meta, steps, sigs := snap.Meta, snap.Steps, snap.Signals
 	var input json.RawMessage
 	if meta.InputSize > 0 {
 		data, err := wf.Store.GetInput(ctx, dagID)

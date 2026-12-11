@@ -103,14 +103,13 @@ func AwaitByID[T any](ctx context.Context, wf *Workflow, dagID, stepID string) (
 // tests and for admin UIs. A DAG whose only remaining work is blocked at
 // breakpoints still reports DAGStatusRunning — see ListBreakpoints for the
 // blocked view.
+//
+// It reads through Snapshot: one consistent read, steps sorted by ID, and an
+// error (not a missing step) for a record that does not decode.
 func DAGInfo(ctx context.Context, wf *Workflow, dagID string) (DAGMeta, []StepRecord, error) {
-	meta, _, err := wf.Store.GetMeta(ctx, dagID)
+	snap, err := Snapshot(ctx, wf, dagID)
 	if err != nil {
 		return DAGMeta{}, nil, err
 	}
-	steps, err := wf.Store.ListSteps(ctx, dagID)
-	if err != nil {
-		return meta, nil, err
-	}
-	return meta, steps, nil
+	return snap.Meta, snap.Steps, nil
 }

@@ -114,7 +114,7 @@ func (l *ringLogger) dump() string {
 // Each failed attempt is logged with the servers' own output so the flake stays
 // visible in CI instead of being silently absorbed. Delete this once the
 // nightly has been clean for long enough to trust the bootstrap.
-func startClusterWithRetry(t *testing.T) *embed.Cluster {
+func startClusterWithRetry(t testing.TB) *embed.Cluster {
 	t.Helper()
 	const attempts = 3
 	var lastErr error

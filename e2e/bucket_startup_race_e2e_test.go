@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -53,7 +54,7 @@ func TestBucketStartupRace(t *testing.T) {
 		if round > 0 {
 			setupRetry(t, "delete bucket", func(ctx context.Context) error {
 				err := admin.DeleteKeyValue(ctx, "ebind-dags")
-				if err == jetstream.ErrBucketNotFound {
+				if errors.Is(err, jetstream.ErrBucketNotFound) {
 					return nil
 				}
 				return err

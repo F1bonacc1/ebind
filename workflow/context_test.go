@@ -46,11 +46,8 @@ func TestContextDAG_DynamicStep_InheritsDAGDefaultRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := storedPolicy(t, wf, dag.ID(), "dyn")
-	if got == nil {
-		t.Fatal("dynamic step Policy = nil; want the DAG's WithRetry default")
-	}
-	if !reflect.DeepEqual(*got, p) {
-		t.Fatalf("dynamic step Policy = %+v; want %+v", *got, p)
+	if got == nil || !reflect.DeepEqual(*got, p) {
+		t.Fatalf("dynamic step Policy = %+v; want the DAG's WithRetry default %+v", got, p)
 	}
 
 	// The step's policy is a copy: mutating it must not reach the DAG meta.

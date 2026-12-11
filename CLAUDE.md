@@ -95,6 +95,7 @@ workflow/
   store.go               StateStore interface (GetMetaLatest: leader read; CreateDAG: atomic DAG create; CompleteStep: atomic step+result) + DAGChange (WatchDAG stream item)
   store_mem.go           In-memory impl (tests + exported for external use)
   store_nats.go          JetStream KV impl
+  store_nats_snapshot.go NatsStore.SnapshotDAG: one batch direct get (multi_last) of meta+steps+signals; watch fallback on 413/truncation; no-responders retry
   store_nats_batch.go    CreateDAG and CompleteStep as atomic batches (publishAtomicRetry); kvStreamConfig + openOrCreateBucket (create with allow_atomic)
   events.go              EventBus interface + Event types
   events_mem.go          Channel-based impl for tests
@@ -117,7 +118,8 @@ workflow/
   exit.go                ExitHandler/ExitOutcomeRef (#45): Submit rules (validateExitSteps), resolveExitOutcome, decideExit (meta CAS running→finalizing); gates in state.go (exitBlocks), driven by scheduler.go advanceExit
   hook.go                workflow.StepHook (implements worker.StepHook); done = status+result in one commit; persists error_kind+message on failure
   context.go             FromContext — dynamic step addition
-  await.go               Await[T] via KV WatchResult + DAGInfo
+  await.go               Await[T] via KV WatchResult + DAGInfo (reads through Snapshot)
+  snapshot.go            Snapshot (#44): DAGSnapshot, optional DAGSnapshotter, leader-confirmed not-found retry, WatchDAG fallback; MemStore.SnapshotDAG
   query.go               ListDAGsByLabels + MatchesLabels — query history by immutable label
 
 internal/testutil/
@@ -158,6 +160,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/exit_handler_test.go` (runs once after done/failed/cancel; Cancel of a paused DAG; Cancel after the decision; sweep repairs lost events and cancels stragglers; Cancel vs last completion, 200 rounds; Pause never holds it; dynamic rules; Submit validation; several handlers)
   - `workflow/terminal_guard_test.go` (late/contradictory completion reports leave terminal steps and final DAGs unchanged; finalize from stored steps; sweep finalizes a lost last completion; event Nak/Ack settlement)
   - `workflow/input_test.go` (#46: round trip, encoded at `WithInput`, encode error and oversized input write nothing, counts toward `MaxSubmitBatch`, raw rerun, uncertain-commit retry, hook sees `InputSize`, a leftover input key is ignored, `ContextDAG.Input` incl. nil receiver, `DeleteDAG`, `Debug` prints size only)
+  - `workflow/snapshot_test.go` (#44: contract on Mem, Nats, the Nats watch fallback and a store without `SnapshotDAG`; undecodable meta/step/signal names its key; >1024 subjects falls back; lagging replica retries, gives up without `ErrDAGNotFound`; no-responders retry; final meta ⇒ every step terminal under concurrent writes; `DAGInfo`/`Debug` error on an undecodable step). `snapshot_bench_test.go`: `BenchmarkDAGRead` (old list path vs Snapshot vs watch)
   - `workflow/dynamic_finalize_test.go` (#62: a store whose `ListSteps` lists keys, then lets a step add a child and end, then reads values; step-added event, `maybeFinalize`, `decideExit` and the sweep's paused case never end the DAG with the child pending; `settledSteps`)
 - **Integration** — real in-process NATS via `embed.StartNode`:
   - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, input contract (round trip, rejected create writes none, recreate after delete; Nats: a leftover input key conflicts, a `p.step.q` input never overwrites step `q.input` of `p`), 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete; exclusive key claims: stale claim writes nothing, takeover, CAS delete, no revision reuse after delete, takeover over a pinned ID's tombstones, key records never listed as DAGs)
@@ -179,6 +182,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `e2e/atomic_submit_e2e_test.go` (900-step Submits across a KV stream-leader kill: every DAG complete or absent)
   - `e2e/exclusive_key_e2e_test.go` (a paused holder keeps its key while contenders hammer it through a leader kill; takeover race with the old leader down: one winner, no loser DAG)
   - `e2e/exit_handler_e2e_test.go` (KV stream leader killed between the last step's completion and the exit dispatch, natural end and after Cancel: the exit handler runs exactly once with the right outcome)
+  - `e2e/snapshot_e2e_test.go` (#44 at R=3 with a follower restart: final meta ⇒ every step terminal from every node; read right after each create never `ErrDAGNotFound`; `BenchmarkSnapshotCluster`)
   - `e2e/lease_e2e_test.go` (heartbeat lease across a kill of the worker's node and of its consumer leader; dead-worker takeover)
 
 Run patterns:
@@ -562,6 +566,30 @@ if a non-optional exit handler did not end done). Invariants:
 
 ### Waiting on DAG state: watch, never poll Get
 `StateStore.WatchDAG` streams a DAG's meta + step records (snapshot, `Synced`, then every change). On NatsStore it is a KV `WatchFiltered` (ordered consumer), so it never sees the direct-get staleness below; a closed channel means "re-watch", and the fresh snapshot makes that restart-safe. `WaitForBreakpoint` is built on it and evaluates the computed gate (`ComputeBreakpoints`), never the advisory marks. MemStore's watch never blocks writers: a subscriber whose buffer fills is closed. `WatchDAG` is part of the `StateStore` interface and of `runStoreContract` (`runWatchDAGContract`, also run against NatsStore).
+
+### Snapshot is for observation, never for decisions
+`Snapshot` (#44, `DAGInfo` and `Debug` read through it) returns a DAG's meta,
+steps and signals in one read. On NatsStore that is one batch direct get with
+`multi_last`: the server reads it under the stream's `isolateMu`, up to the
+last sequence, and an atomic batch commit takes the same lock, so the result is
+one cut of the bucket (a final meta never comes with a step still running).
+Invariants:
+- **Any replica answers**, so the cut can be behind the leader. A missing meta
+  is confirmed with `GetMetaLatest` and retried until a read has it
+  (`snapshotCatchUpTimeout`); it is `ErrDAGNotFound` only when the leader has
+  no meta either. `TestSnapshotReadAfterCreate` fails without that retry.
+- **Never decide from it.** An old cut can show every step ended while the
+  leader holds a new dynamic step, and the meta CAS would still succeed. Body-
+  ending decisions keep reading through `settledSteps`.
+- **Strict decoding**: an undecodable record is an error naming its key, never
+  a missing record.
+- **Fallbacks**: a read with more than 1024 subjects (413) or cut at the
+  server's byte limit uses an ordered KV watch (a consumer per read, so not the
+  default). `no responders` (direct-get subscriptions not up yet after a start)
+  is retried for `noRespondersRetryFor`: the request is raw, so nats.go does
+  not retry it.
+- `DAGSnapshotter` is optional, not part of `StateStore`: other stores get the
+  generic WatchDAG + ListSignals path.
 
 ### KV reads are direct-get — no read-your-writes
 NATS JetStream KV `Get` is a *direct get*: hardcoded `AllowDirect: true` on the bucket stream, served by any in-sync replica via a queue group, not just the leader. A `Create`/`Update` commits at quorum (leader + 1 of 2 followers); the third replica applies a beat later. So a `Get` issued immediately after a write can be answered by a lagging replica and return a stale value — including `ErrKeyNotFound`/`ErrStepNotFound` for a key that definitely exists. The window is widest right after a node restart (the rejoined replica is back in the direct-get pool but a hair behind). **Never read-back-after-write to recover a revision** — `StateStore.PutStep`/`PutMeta` should return the new revision (as `kv.Create`/`kv.Update` do) and callers CAS from it directly. When a decision needs the latest meta (runtime
