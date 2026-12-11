@@ -105,7 +105,7 @@ workflow/
   step.go                Step + StepOption
   dag.go                 DAG builder, Submit, cycle detection
   scope.go               Builder interface (sealed) + Scope/Path: build-time fragments; validateStepID (Submit's step-ID check)
-  scheduler.go           handleEvent + watchLeadership + sweep
+  scheduler.go           handleEvent + watchLeadership + sweep; settledSteps (the read every body-ending decision uses, #62)
   breakpoint.go          per-step breakpoints: ComputeBreakpoints, ListBreakpoints, ResumeBreakpoint, ReleaseStep
   breakpoint_runtime.go  ArmBreakpoints/DisarmBreakpoints (runtime arming) + BPFence token helpers + sweep repair
   wait_breakpoint.go     WaitForBreakpoint: fold a WatchDAG stream, return the first matching stop
@@ -155,10 +155,12 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/exit_state_test.go` (pure exit gate: not ready while any other step runs, decision after done/failed/cascade skip, cancel stragglers, final-status table, fence signal ignored, DAGs without exit handlers unchanged)
   - `workflow/exit_handler_test.go` (runs once after done/failed/cancel; Cancel of a paused DAG; Cancel after the decision; sweep repairs lost events and cancels stragglers; Cancel vs last completion, 200 rounds; Pause never holds it; dynamic rules; Submit validation; several handlers)
   - `workflow/terminal_guard_test.go` (late/contradictory completion reports leave terminal steps and final DAGs unchanged; finalize from stored steps; sweep finalizes a lost last completion; event Nak/Ack settlement)
+  - `workflow/dynamic_finalize_test.go` (#62: a store whose `ListSteps` lists keys, then lets a step add a child and end, then reads values; step-added event, `maybeFinalize`, `decideExit` and the sweep's paused case never end the DAG with the child pending; `settledSteps`)
 - **Integration** — real in-process NATS via `embed.StartNode`:
   - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete; exclusive key claims: stale claim writes nothing, takeover, CAS delete, no revision reuse after delete, takeover over a pinned ID's tombstones, key records never listed as DAGs)
   - `workflow/exclusive_nats_test.go` (Submit races on one key through NatsStore: first claim and takeover; delete + pinned resubmit)
   - `workflow/store_noresponders_test.go` (CreateDAG and CompleteStep retry `no responders` while the KV stream has no subjects, give up after `noRespondersRetryFor`, never retry an uncertain commit)
+  - `workflow/dynamic_finalize_integration_test.go` (#62: chains of 30 dynamic steps, each adding the next, with and without an exit handler: every DAG ends done with every step done)
   - `workflow/exit_handler_integration_test.go` (Cancel while a step runs: the exit handler runs once after it, the DAG is finalizing meanwhile, the exclusive key is held until the DAG is final)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
   - `workflow/store_complete_test.go` (CompleteStep contract on Mem + Nats: commits both, stale writes neither, never creates, empty result, wakes WatchResult)
@@ -293,6 +295,19 @@ its own:
   fresh `ListSteps`, never the caller's in-memory state. A lagging read shows a
   step as not terminal yet, never as a wrong terminal status, so the worst
   case is no finalization now; the sweep finalizes later.
+- **Every decision that ends a DAG's body reads through `settledSteps`**
+  (`finalizeDAG`/`finalizeStored`, `maybeFinalize`, `decideExit`, the sweep's
+  paused case). `ListSteps` is not a snapshot: NatsStore lists the keys, then
+  gets each value, so a running step can add a dynamic step and end in
+  between, and every step looks terminal (#62: DAG finalized done with the new
+  step pending; with exit handlers the new step was canceled as a straggler).
+  A dynamic step is stored before its parent is written done, so a second
+  `ListSteps` after the first one's value reads has it; a step in the second
+  read that the first lacks means "decide nothing now" (the step-added and
+  completion events, or the sweep, decide later). Compare whole reads, never
+  raw key lists: a deleted step key stays listed as a tombstone subject (a
+  pinned DAG ID resubmitted after `DeleteDAG`). Never finalize from
+  `loadState`'s state.
 
 **Events are settled by outcome** (`settleEvent`): handled → Ack; failed →
 Nak (redelivered after 1s) while the event is younger than

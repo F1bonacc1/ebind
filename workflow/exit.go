@@ -199,8 +199,10 @@ func decideExit(ctx context.Context, store StateStore, dagID string) (meta DAGMe
 		if meta.Status != DAGStatusRunning {
 			return meta, false, nil
 		}
-		steps, err := store.ListSteps(ctx, dagID)
-		if err != nil {
+		// Settled read: a step list can miss a dynamic step added while it
+		// was read, which this decision would then cancel as a straggler.
+		steps, settled, err := settledSteps(ctx, store, dagID)
+		if err != nil || !settled {
 			return meta, false, err
 		}
 		fresh := &DAGState{Meta: meta, Steps: make(map[string]StepRecord, len(steps))}
