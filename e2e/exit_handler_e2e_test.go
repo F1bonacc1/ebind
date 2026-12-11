@@ -60,9 +60,7 @@ func TestExitHandlerSurvivesLeaderKill(t *testing.T) {
 		gateExit.Release()
 		h.cluster.ShutdownNode(victim)
 
-		waitFor(t, 2*time.Minute, "DAG "+dagID+" ends "+string(want), func() bool {
-			return h.dagStatus(pctx, dagID) == want
-		})
+		h.waitDAGStatus(t, pctx, 2*time.Minute, dagID, want)
 		time.Sleep(3 * time.Second) // room for a duplicate run to show up
 		if runs := exitRunsOf(dagID); !slices.Equal(runs, []workflow.DAGStatus{want}) {
 			t.Fatalf("exit handler runs = %v, want exactly [%s]", runs, want)
