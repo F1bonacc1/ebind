@@ -41,6 +41,11 @@ E2E_TIMEOUT ?= 600s
 test-e2e: ## Run the cluster chaos e2e test (3-node embedded NATS; E2E_COUNT=n to repeat)
 	$(GO) test -race -tags e2e -count=$(E2E_COUNT) -timeout $(E2E_TIMEOUT) -v ./e2e/
 
+.PHONY: test-e2e-patched
+test-e2e-patched: ## Run test-e2e against nats-server with e2e/patches applied (what the nightly runs)
+	modfile=$$(GO=$(GO) ./e2e/patches/apply.sh) && \
+	$(GO) test -race -tags e2e -modfile="$$modfile" -count=$(E2E_COUNT) -timeout $(E2E_TIMEOUT) -v ./e2e/
+
 .PHONY: examples
 examples: ## Run every example; each must exit 0 (EXAMPLE_TIMEOUT=60s each)
 	GO=$(GO) ./examples/run-all.sh

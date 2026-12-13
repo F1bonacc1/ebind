@@ -28,5 +28,8 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run cluster e2e test 10x
-        run: make test-e2e E2E_COUNT=10 E2E_TIMEOUT=4500s
+      # Against nats-server with e2e/patches applied: the stock server has a
+      # data race of its own (nats-io/nats-server#8859) that -race reports.
+      # PR CI and ebind users keep the stock server.
+      - name: Run cluster e2e test 10x (patched nats-server)
+        run: make test-e2e-patched E2E_COUNT=10 E2E_TIMEOUT=4500s

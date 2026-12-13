@@ -184,6 +184,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `e2e/exit_handler_e2e_test.go` (KV stream leader killed between the last step's completion and the exit dispatch, natural end and after Cancel: the exit handler runs exactly once with the right outcome)
   - `e2e/snapshot_e2e_test.go` (#44 at R=3 with a follower restart: final meta ⇒ every step terminal from every node; read right after each create never `ErrDAGNotFound`; `BenchmarkSnapshotCluster`)
   - `e2e/lease_e2e_test.go` (heartbeat lease across a kill of the worker's node and of its consumer leader; dead-worker takeover)
+  - The nightly runs them with `make test-e2e-patched`: nats-server with `e2e/patches/*.patch` applied (`e2e/patches/apply.sh` copies the module, patches it, and points an alternate go.mod at it via `-modfile`). Each patch fixes a race that is nats-server's own (nats-io/nats-server#8859: `applyStreamMsgOp` reads a map unlocked) and that `-race` would otherwise report. ebind's go.mod, `make test`, PR CI and users keep the stock server. A patch that stops applying after a nats-server bump fails the nightly on purpose: delete it if the upstream issue is fixed, else regenerate it. Never move a patch into go.mod: a `replace` there doesn't reach ebind's users.
 
 Run patterns:
 ```sh
@@ -191,6 +192,7 @@ make test              # all tests with -race
 make test-short        # unit-only
 make test-count        # 3× runs (flake hunt)
 make test-e2e          # cluster chaos e2e (~2 min, tag-gated)
+make test-e2e-patched  # the same against nats-server with e2e/patches applied (what the nightly runs)
 make examples          # run every example (each must exit 0 within 60s)
 make cover             # HTML coverage
 ```
