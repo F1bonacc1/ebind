@@ -1,0 +1,33 @@
+nats-io/nats-server#8859 (open as of v2.15.1): applyStreamMsgOp checks
+mset.expectedPerSubjectSequence for nil without clMu, while
+batchStagedDiff.commit allocates the map under clMu. The map is nil on a new
+stream and after every leader change, so -race reports the pair in cluster
+tests that restart a node under atomic-batch load (TestSnapshotReadAfterCreate,
+about 1 run in 10 on CI). This takes clMu before the check: a lookup and a
+delete on a nil map are no-ops, so the check is not needed under the lock.
+
+Applied only by e2e/patches/apply.sh (make test-e2e-patched, the nightly).
+Delete this file once nats-server ships a fix for #8859.
+
+--- a/server/jetstream_cluster.go
++++ b/server/jetstream_cluster.go
+@@ -6080,14 +6080,12 @@
+ 	}
+ 
+ 	// Clear expected per subject state after processing.
+-	if mset.expectedPerSubjectSequence != nil {
+-		mset.clMu.Lock()
+-		if subj, found := mset.expectedPerSubjectSequence[lseq]; found {
+-			delete(mset.expectedPerSubjectSequence, lseq)
+-			delete(mset.expectedPerSubjectInProcess, subj)
+-		}
+-		mset.clMu.Unlock()
++	mset.clMu.Lock()
++	if subj, found := mset.expectedPerSubjectSequence[lseq]; found {
++		delete(mset.expectedPerSubjectSequence, lseq)
++		delete(mset.expectedPerSubjectInProcess, subj)
+ 	}
++	mset.clMu.Unlock()
+ 
+ 	if err != nil {
+ 		if err == errLastSeqMismatch {
