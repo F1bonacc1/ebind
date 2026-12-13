@@ -56,6 +56,34 @@ func publishWithRetry(t *testing.T, ctx context.Context, js jetstream.JetStream,
 	t.Fatalf("publish %q did not succeed within %s: %v", subj, timeout, lastErr)
 }
 
+// createStreamWithRetry creates cfg in short attempts until total runs out.
+// Right after a cluster starts, its meta group is still settling, and a
+// JetStream API request can lose its reply or go unanswered. nats.go applies
+// its own 5s request timeout only when the context has no deadline, so a
+// single CreateStream under a long context waits out that whole deadline:
+// TestCluster_FormsQuorum failed in CI after 10.31s on its 10s context
+// (create replicated stream: context deadline exceeded). Same mechanism as
+// provisionWithRetry in cmd/ebctl/open_only_test.go. The server answers a
+// create whose config equals an existing or in-flight stream as a success,
+// so a retry is safe.
+func createStreamWithRetry(t *testing.T, js jetstream.JetStream, cfg jetstream.StreamConfig, total time.Duration) jetstream.Stream {
+	t.Helper()
+	deadline := time.Now().Add(total)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s, err := js.CreateStream(ctx, cfg)
+		cancel()
+		if err == nil {
+			return s
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("create stream %s: %v", cfg.Name, err)
+		}
+		t.Logf("create stream %s failed, retrying: %v", cfg.Name, err)
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 func TestCluster_FormsQuorum(t *testing.T) {
 	c, err := StartCluster(ClusterConfig{Size: 3, Name: "test-quorum"})
 	if err != nil {
@@ -76,17 +104,15 @@ func TestCluster_FormsQuorum(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	s, err := js.CreateStream(ctx, jetstream.StreamConfig{
+	s := createStreamWithRetry(t, js, jetstream.StreamConfig{
 		Name:     "CL_TEST",
 		Subjects: []string{"cl.test.>"},
 		Replicas: 3,
-	})
-	if err != nil {
-		t.Fatalf("create replicated stream: %v", err)
-	}
+	}, 60*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
 	info, err := s.Info(ctx)
 	if err != nil {
 		t.Fatalf("stream info: %v", err)
@@ -121,17 +147,14 @@ func TestCluster_RestartNode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-
-	s, err := js.CreateStream(ctx, jetstream.StreamConfig{
+	s := createStreamWithRetry(t, js, jetstream.StreamConfig{
 		Name:     "RESTART_TEST",
 		Subjects: []string{"rt.>"},
 		Replicas: 3,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, 60*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
 
 	publishWithRetry(t, ctx, js, "rt.pre", []byte("before"), 15*time.Second)
 
@@ -220,17 +243,14 @@ func TestCluster_SurvivesOneNodeLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	_, err = js.CreateStream(ctx, jetstream.StreamConfig{
+	createStreamWithRetry(t, js, jetstream.StreamConfig{
 		Name:     "FAIL_TEST",
 		Subjects: []string{"ft.>"},
 		Replicas: 3,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, 60*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 
 	publishWithRetry(t, ctx, js, "ft.pre", []byte("before"), 15*time.Second)
 
