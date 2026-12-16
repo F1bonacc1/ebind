@@ -9,3 +9,9 @@ coverage:
     patch:
       default:
         informational: true
+# Count a line where only some statements ran as covered, like go tool cover
+# (which counts statements, not lines). Without it a one-line
+# `if err != nil { return err }` whose return never ran counts as a miss.
+parsers:
+  go:
+    partials_as_hits: true

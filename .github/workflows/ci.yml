@@ -36,9 +36,6 @@ jobs:
     name: Test (race + coverage)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write # Codecov upload via OIDC, no stored token
     steps:
       - uses: actions/checkout@v7
 
@@ -60,14 +57,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      # Feeds the README coverage badge. Fork PRs get no OIDC token, so a
+      # Feeds the README coverage badge. Fork PRs get no secrets, so a
       # failed upload never fails the job.
       - name: Upload coverage to Codecov
         if: always()
         uses: codecov/codecov-action@v7
         with:
           files: coverage.out
-          use_oidc: true
+          token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
   e2e:
