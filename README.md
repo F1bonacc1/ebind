@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/F1bonacc1/ebind/actions/workflows/ci.yml/badge.svg)](https://github.com/F1bonacc1/ebind/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/F1bonacc1/ebind/actions/workflows/codeql.yml/badge.svg)](https://github.com/F1bonacc1/ebind/actions/workflows/codeql.yml)
+[![Coverage](https://codecov.io/gh/F1bonacc1/ebind/branch/main/graph/badge.svg)](https://codecov.io/gh/F1bonacc1/ebind)
 [![Go Reference](https://pkg.go.dev/badge/github.com/f1bonacc1/ebind.svg)](https://pkg.go.dev/github.com/f1bonacc1/ebind)
 [![Go Report Card](https://goreportcard.com/badge/github.com/f1bonacc1/ebind)](https://goreportcard.com/report/github.com/f1bonacc1/ebind)
 [![Latest release](https://img.shields.io/github/v/release/F1bonacc1/ebind?include_prereleases&sort=semver)](https://github.com/F1bonacc1/ebind/releases)
