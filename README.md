@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/F1bonacc1/ebind/actions/workflows/ci.yml/badge.svg)](https://github.com/F1bonacc1/ebind/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/F1bonacc1/ebind/actions/workflows/codeql.yml/badge.svg)](https://github.com/F1bonacc1/ebind/actions/workflows/codeql.yml)
+[![Coverage](https://codecov.io/gh/F1bonacc1/ebind/branch/main/graph/badge.svg)](https://codecov.io/gh/F1bonacc1/ebind)
 [![Go Reference](https://pkg.go.dev/badge/github.com/f1bonacc1/ebind.svg)](https://pkg.go.dev/github.com/f1bonacc1/ebind)
 [![Go Report Card](https://goreportcard.com/badge/github.com/f1bonacc1/ebind)](https://goreportcard.com/report/github.com/f1bonacc1/ebind)
 [![Latest release](https://img.shields.io/github/v/release/F1bonacc1/ebind?include_prereleases&sort=semver)](https://github.com/F1bonacc1/ebind/releases)
@@ -10,6 +11,8 @@
 A Go task queue + DAG workflow engine built on NATS JetStream.
 
 Function-first ergonomics (`Register(reg, MyFunc)`, `Enqueue(c, MyFunc, args...)`, `Await[T](ctx, fut)`) on top of a persistent queue with retries, dead-lettering, and optional DAG orchestration - all driven by a single NATS dependency that can run as an embedded in-process server (including 3-node HA cluster) or against an external JetStream deployment.
+
+> **Pre-1.0.** The API may still change between minor releases. Delivery is at-least-once, so handlers must be idempotent. DAG workflows on an external NATS deployment need nats-server 2.12+ (the embedded server already is). See [Status](#status) for what is done and what is not.
 
 ## Why ebind
 
@@ -502,7 +505,7 @@ cmd/ebctl/    operator CLI: inspect DAGs/steps/results, DLQ, streams
 
 ## Examples
 
-[`examples/`](./examples) holds 22 self-contained runnable programs, each starting its own embedded NATS - from basic enqueue/await through retries, middleware, and cluster HA to every workflow feature (fan-out, optional steps, dynamic steps, temporal deps, placement, cancel, pause/resume, breakpoints, breakpoint matchers and runtime arming, submit hooks, label queries, signals, reusable fragments, exclusive keys). Start with the [index](./examples/README.md).
+[`examples/`](./examples) holds 23 self-contained runnable programs, each starting its own embedded NATS - from basic enqueue/await through retries, middleware, and cluster HA to every workflow feature (fan-out, optional steps, dynamic steps, temporal deps, placement, cancel, pause/resume, breakpoints, breakpoint matchers and runtime arming, submit hooks, label queries, signals, reusable fragments, exclusive keys, exit handlers). Start with the [index](./examples/README.md).
 
 ## Development
 
@@ -519,11 +522,17 @@ make demo          # run cmd/demo end-to-end
 
 ## Status
 
-- v1 (task queue): done - retries, DLQ, middleware, embedded HA cluster.
-- v2 (DAG workflows): done - optional steps, retry policies, dynamic DAGs.
-- v2.1 (stranded recovery): done - leader-acquisition sweep.
-- v2.2 (signals): done - human-in-the-loop waits with payload delivery, cross-DAG capable.
-- v2+ (future): phantom-Running detection, saga/compensation, durable timers.
+Pre-1.0: the API may still change between minor releases (see the [release notes](https://github.com/F1bonacc1/ebind/releases)).
+
+Done:
+
+- **Task queue** - retries, DLQ, middleware, heartbeat leases for long-running handlers, embedded single-node and 3-node HA cluster.
+- **DAG workflows** - optional steps, per-step retry policies, dynamic steps, all-or-nothing `Submit`, pause/resume/cancel, stranded-DAG recovery sweep.
+- **Coordination** - signals (human-in-the-loop), exclusive keys, exit handlers, reusable fragments, the DAG's input.
+- **Debugging and visibility** - step breakpoints (armed at submit or at runtime), label queries, consistent DAG snapshots, `ebctl`.
+- **Testing** - a cluster chaos suite that kills and restarts nodes mid-workflow on a 3-node cluster.
+
+Not yet: phantom-Running detection, saga/compensation, durable timers.
 
 ## License
 
