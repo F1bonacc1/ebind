@@ -3,6 +3,9 @@
 GO ?= go
 GOLANGCI_LINT ?= golangci-lint
 PKGS = ./...
+# Library packages counted in the coverage profile, whichever package's tests
+# exercise them (client and stream are tested from worker and workflow).
+COVERPKG = ./task/...,./client/...,./worker/...,./workflow/...,./stream/...,./dlq/...,./embed/...
 
 # ---------------------------------------------------------------------------
 # Help
@@ -20,7 +23,7 @@ build: ## Compile every package
 
 .PHONY: test
 test: ## Run all tests with race detector + coverage profile
-	$(GO) test -race -timeout 180s -coverprofile=coverage.out -covermode=atomic $(PKGS)
+	$(GO) test -race -timeout 180s -coverpkg=$(COVERPKG) -coverprofile=coverage.out -covermode=atomic $(PKGS)
 
 .PHONY: test-short
 test-short: ## Run only short/unit tests (no embedded NATS spin-up)
@@ -56,7 +59,7 @@ bench: ## Run benchmarks
 
 .PHONY: cover
 cover: ## Generate coverage report + open in browser
-	$(GO) test -race -coverprofile=coverage.out -covermode=atomic $(PKGS)
+	$(GO) test -race -coverpkg=$(COVERPKG) -coverprofile=coverage.out -covermode=atomic $(PKGS)
 	$(GO) tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report written to coverage.html"
 
