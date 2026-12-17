@@ -5,10 +5,14 @@ package e2e
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/f1bonacc1/ebind/task"
+	"github.com/f1bonacc1/ebind/worker"
 	"github.com/f1bonacc1/ebind/workflow"
 )
 
@@ -179,8 +183,16 @@ var (
 )
 
 type leaseRun struct {
-	worker string
-	cause  error // context.Cause when the run ended by cancellation
+	worker  string
+	taskID  string    // from the delivered envelope (leaseDeliveryMiddleware)
+	attempt int       // the delivery's NumDelivered
+	started time.Time // when the handler started
+	cause   error     // context.Cause when the run ended by cancellation
+}
+
+func (r leaseRun) String() string {
+	return fmt.Sprintf("{worker=%s task=%s attempt=%d started=%s cause=%v}",
+		r.worker, r.taskID, r.attempt, r.started.Format("15:04:05.000"), r.cause)
 }
 
 type leaseRunLog struct {
@@ -188,10 +200,13 @@ type leaseRunLog struct {
 	runs []*leaseRun
 }
 
-func (l *leaseRunLog) start(worker string) *leaseRun {
+func (l *leaseRunLog) start(ctx context.Context, worker string) *leaseRun {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	r := &leaseRun{worker: worker}
+	r := &leaseRun{worker: worker, started: time.Now()}
+	if d, ok := ctx.Value(leaseDeliveryKey{}).(leaseDelivery); ok {
+		r.taskID, r.attempt = d.taskID, d.attempt
+	}
 	l.runs = append(l.runs, r)
 	return r
 }
@@ -214,6 +229,35 @@ func (l *leaseRunLog) workers() []string {
 	return ws
 }
 
+// describe renders every run, for failure messages.
+func (l *leaseRunLog) describe() string {
+	var b strings.Builder
+	for i, r := range l.snapshot() {
+		fmt.Fprintf(&b, "\n  run %d: %s", i, r)
+	}
+	return b.String()
+}
+
+type leaseDeliveryKey struct{}
+
+type leaseDelivery struct {
+	taskID  string
+	attempt int
+}
+
+// leaseDeliveryMiddleware hands eLeaseHold the delivery's task ID and attempt
+// (NumDelivered), so a duplicate run tells a redelivery (attempt 2) from the
+// same message delivered again as new (attempt 1) or a second enqueue
+// (another task ID).
+func leaseDeliveryMiddleware(next worker.Handler) worker.Handler {
+	return func(ctx context.Context, t *task.Task) ([]byte, error) {
+		if t.Name == "e2e.eLeaseHold" {
+			ctx = context.WithValue(ctx, leaseDeliveryKey{}, leaseDelivery{taskID: t.ID, attempt: t.Attempt})
+		}
+		return next(ctx, t)
+	}
+}
+
 func resetLease() {
 	leaseGate = newGate()
 	leaseLog.mu.Lock()
@@ -222,7 +266,7 @@ func resetLease() {
 }
 
 func leaseHold(ctx context.Context, worker string, x int) (int, error) {
-	r := leaseLog.start(worker)
+	r := leaseLog.start(ctx, worker)
 	got, err := leaseGate.pass(ctx, x)
 	if err != nil {
 		leaseLog.mu.Lock()

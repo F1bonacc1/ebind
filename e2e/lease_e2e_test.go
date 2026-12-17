@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -42,12 +43,17 @@ func TestClusterLeaseE2E(t *testing.T) {
 	// holdSingleRun keeps the gate closed for d and fails as soon as the task
 	// starts a second time: JetStream redelivered a task its worker still
 	// held.
-	holdSingleRun := func(t *testing.T, d time.Duration) {
+	// On failure it dumps every run (task ID, attempt, start time) and the
+	// durable's state, so a duplicate shows whether JetStream redelivered the
+	// message (attempt 2), delivered it again as new (attempt 1, consumer
+	// delivered count up) or the worker ran one delivery twice (count flat).
+	holdSingleRun := func(t *testing.T, d time.Duration, durable string, killedAt time.Time) {
 		t.Helper()
 		deadline := time.Now().Add(d)
 		for time.Now().Before(deadline) {
 			if ws := leaseLog.workers(); len(ws) != 1 {
-				t.Fatalf("task redelivered while its worker held it; runs by %v", ws)
+				t.Fatalf("task redelivered while its worker held it; runs by %v (kill at %s)%s\n  %s after: %s",
+					ws, killedAt.Format("15:04:05.000"), leaseLog.describe(), durable, h.consumerState(durable))
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
@@ -64,13 +70,16 @@ func TestClusterLeaseE2E(t *testing.T) {
 		if victim < 0 {
 			t.Fatalf("w1 connected to unknown URL %q", w1.nc.ConnectedUrl())
 		}
-		t.Logf("killing node %d, the node w1 is connected to, while w1 holds the task", victim)
+		durable := "ebind-targets-" + stream.TargetToken(worker.ConcreteTarget("w1"))
+		t.Logf("killing node %d, the node w1 is connected to, while w1 holds the task;%s\n  %s before: %s",
+			victim, leaseLog.describe(), durable, h.consumerState(durable))
+		killedAt := time.Now()
 		h.cluster.ShutdownNode(victim)
 		waitFor(t, 15*time.Second, "w1 fails over to a surviving node", func() bool {
 			return w1.nc.Status() == nats.CONNECTED && w1.nc.ConnectedUrl() != h.urls[victim]
 		})
 
-		holdSingleRun(t, wait+4*time.Second)
+		holdSingleRun(t, wait+4*time.Second, durable, killedAt)
 		leaseGate.Release()
 		awaitInt(t, fut, 60*time.Second, 1)
 		if ws := leaseLog.workers(); !slices.Equal(ws, []string{"w1"}) {
@@ -105,11 +114,14 @@ func TestClusterLeaseE2E(t *testing.T) {
 			client.EnqueueOptions{Target: worker.ConcreteTarget(holder.id)}, 2)
 		waitReached(t, leaseGate, 30*time.Second)
 
-		t.Logf("killing node %d, leader of %s's consumer (%s is connected to node %d)",
-			leader, holder.id, holder.id, h.nodeIndexByURL(holder.nc.ConnectedUrl()))
+		durable := "ebind-targets-" + stream.TargetToken(worker.ConcreteTarget(holder.id))
+		t.Logf("killing node %d, leader of %s's consumer (%s is connected to node %d);%s\n  %s before: %s",
+			leader, holder.id, holder.id, h.nodeIndexByURL(holder.nc.ConnectedUrl()),
+			leaseLog.describe(), durable, h.consumerState(durable))
+		killedAt := time.Now()
 		h.cluster.ShutdownNode(leader)
 
-		holdSingleRun(t, wait+4*time.Second)
+		holdSingleRun(t, wait+4*time.Second, durable, killedAt)
 		leaseGate.Release()
 		awaitInt(t, fut, 60*time.Second, 2)
 		if ws := leaseLog.workers(); !slices.Equal(ws, []string{holder.id}) {
@@ -206,6 +218,47 @@ func (h *harness) enqueueOptsWithRetry(t *testing.T, timeout time.Duration, fn a
 	}
 	t.Fatalf("enqueue did not succeed within %s: %v", timeout, lastErr)
 	return nil
+}
+
+// consumerState renders an EBIND_TASKS durable's state for failure
+// diagnosis: its raft leader (node index), delivered and ack-floor
+// sequences, and pending/redelivered counts. Best effort: an error is
+// rendered in place.
+func (h *harness) consumerState(durable string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := h.js.Stream(ctx, stream.TaskStream)
+	if err != nil {
+		return "stream: " + err.Error()
+	}
+	c, err := s.Consumer(ctx, durable)
+	if err != nil {
+		return "consumer: " + err.Error()
+	}
+	info, err := c.Info(ctx)
+	if err != nil {
+		return "info: " + err.Error()
+	}
+	leader, streamLeader := "?", "?"
+	if info.Cluster != nil {
+		leader = info.Cluster.Leader
+	}
+	if si := s.CachedInfo(); si != nil && si.Cluster != nil {
+		streamLeader = si.Cluster.Leader
+	}
+	return fmt.Sprintf("leader=%s (node %d) stream leader=%s (node %d) delivered{consumer=%d stream=%d} ackfloor{consumer=%d stream=%d} ack_pending=%d redelivered=%d pending=%d",
+		leader, h.nodeIndexByName(leader), streamLeader, h.nodeIndexByName(streamLeader),
+		info.Delivered.Consumer, info.Delivered.Stream, info.AckFloor.Consumer, info.AckFloor.Stream,
+		info.NumAckPending, info.NumRedelivered, info.NumPending)
+}
+
+func (h *harness) nodeIndexByName(name string) int {
+	for i, n := range h.cluster.Nodes {
+		if n.Server().Name() == name {
+			return i
+		}
+	}
+	return -1
 }
 
 func (h *harness) nodeIndexByURL(url string) int {
