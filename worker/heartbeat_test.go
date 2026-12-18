@@ -558,7 +558,7 @@ func TestWorker_Heartbeat_ShutdownTimeoutReleasesTask(t *testing.T) {
 	}
 }
 
-// subscribeClaim reuses an existing per-claim durable; a changed AckWait must
+// claimConsumer reuses an existing per-claim durable; a changed AckWait must
 // still reach it, or targeted tasks keep the old value.
 func TestWorker_ClaimDurable_FollowsAckWait(t *testing.T) {
 	env := startHBNode(t)

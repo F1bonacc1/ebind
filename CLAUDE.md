@@ -174,6 +174,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/events_nats_settle_test.go` (NatsBus: a Nak'ed event is redelivered, every delivery carries the original `PublishedAt`)
   - `worker/maxdeliver_test.go` (worker-enforced MaxDeliver: policy above the cap, unlimited policy, completion write failing at the cap, undecided deliveries past the cap end the task without running it, durables unlimited)
   - `worker/heartbeat_test.go` (lease: long handler, dead worker, frozen connection via `testutil.Proxy`, Nak delay, drain, claim-durable AckWait)
+  - `worker/startup_test.go` (a `Run` whose claim subscription fails at startup has taken no task)
 - **Cluster integration** — 3-node in-process cluster:
   - `embed/cluster_test.go`
 - **Cluster chaos e2e** (build tag `e2e`, excluded from `make test`) — every supported operation on a 3-node cluster at R=3, with node kill + restart injected mid-workflow:
@@ -244,6 +245,18 @@ park the only slot at low Concurrency. Shutdown waits for the claim
 refresher, then every loop, then handlers, so a late `wg.Add` can never race
 `wg.Wait`.
 
+### Run's startup is all-or-nothing
+`Worker.Run` creates the general durable and every claim durable before it
+starts any pull loop; after the first loop starts, `Run` returns only through
+shutdown. Never start a loop before a setup step that can still fail: a
+startup error would then cancel handlers already running (`Run`'s context is
+their parent), Nak their tasks with a retry delay and redeliver them, so a
+task ran twice and spent a retry. That happened in the nightly lease e2e: a
+node kill timed out the second claim subscription while the first claim's
+loop was running a task (`TestWorker_RunStartupFailure_TakesNoTask`). Claims
+added later by the refresher still subscribe one by one, and a failure there
+only leaves that claim for the next tick.
+
 ### Every delivery is held under a heartbeat lease
 From just after the target check until settlement, `handle()` holds each
 delivery under a lease (`worker/lease.go`) that heartbeats it every
@@ -270,7 +283,7 @@ cover a few missed heartbeats, not the slowest handler. Invariants:
   handler that outlives `ShutdownGrace` loses its lease and never settles.
 - **Hung handlers keep their task forever.** A heartbeat proves the process
   is alive, not progress; bound handlers with a task `Deadline`.
-- `subscribeClaim` reuses an existing per-claim durable but updates it when
+- `claimConsumer` reuses an existing per-claim durable but updates it when
   its AckWait or MaxDeliver differ from `Options`, so a new AckWait reaches
   targeted tasks too.
 

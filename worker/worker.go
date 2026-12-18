@@ -180,10 +180,10 @@ func (w *Worker) Run(ctx context.Context) error {
 	defer endLeases()
 	rs := &runState{slots: newSlots(w.opts.Concurrency), leaseCtx: leaseCtx}
 
-	w.claimLoopsMu.Lock()
-	w.claimLoops = map[string]*pullLoop{}
-	w.claimLoopsMu.Unlock()
-
+	// Create every consumer before starting any pull loop. A setup error
+	// then returns with nothing taken: a loop started earlier would already
+	// be running handlers, and returning would cancel them mid-work and Nak
+	// their tasks (a retry spent, the task run twice).
 	generalCons, err := tasksStream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
 		Durable:       w.opts.Durable,
 		FilterSubject: stream.TaskSubjectPrefix + ">",
@@ -200,23 +200,29 @@ func (w *Worker) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("worker: consumer: %w", err)
 	}
-	// runCtx lets a failed startup stop the loops it already started; on a
-	// normal shutdown it ends together with ctx.
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-	general := w.startPullLoop(runCtx, generalCons, rs)
-
-	// Seed per-claim loops from the initial claim set.
-	if err := w.reconcileClaimSubs(runCtx, tasksStream, rs); err != nil {
-		cancelRun()
-		_ = w.drain(general, nil, rs)
-		return fmt.Errorf("worker: claim subs: %w", err)
+	claimCons := map[string]jetstream.Consumer{}
+	for _, claim := range w.cachedClaims() {
+		cons, err := w.claimConsumer(ctx, tasksStream, claim)
+		if err != nil {
+			return fmt.Errorf("worker: claim subs: subscribe %q: %w", claim, err)
+		}
+		claimCons[claim] = cons
 	}
+
+	// Nothing below can fail, so the loops watch ctx itself: from here on
+	// Run returns only through shutdown.
+	general := w.startPullLoop(ctx, generalCons, rs)
+	w.claimLoopsMu.Lock()
+	w.claimLoops = make(map[string]*pullLoop, len(claimCons))
+	for claim, cons := range claimCons {
+		w.claimLoops[claim] = w.startPullLoop(ctx, cons, rs)
+	}
+	w.claimLoopsMu.Unlock()
 
 	refresherDone := make(chan struct{})
 	go func() {
 		defer close(refresherDone)
-		w.runClaimRefresher(runCtx, tasksStream, rs)
+		w.runClaimRefresher(ctx, tasksStream, rs)
 	}()
 
 	<-ctx.Done()
@@ -233,16 +239,13 @@ type runState struct {
 
 // drain runs the shutdown sequence once the loops' context has ended. Order
 // matters:
-//  1. Wait for the claim refresher (if started), so it cannot start another
-//     loop.
+//  1. Wait for the claim refresher, so it cannot start another loop.
 //  2. Wait for every pull loop to exit. A loop never starts a handler after
 //     its context ends, so from here on wg only counts down and wg.Wait
 //     cannot race a late wg.Add.
 //  3. Wait for in-flight handlers, up to ShutdownGrace.
 func (w *Worker) drain(general *pullLoop, refresherDone <-chan struct{}, rs *runState) error {
-	if refresherDone != nil {
-		<-refresherDone
-	}
+	<-refresherDone
 	<-general.done
 	w.waitClaimLoops()
 
@@ -280,16 +283,17 @@ func (w *Worker) reconcileClaimSubs(ctx context.Context, ts jetstream.Stream, rs
 		if _, ok := w.claimLoops[claim]; ok {
 			continue
 		}
-		l, err := w.subscribeClaim(ctx, ts, claim, rs)
+		cons, err := w.claimConsumer(ctx, ts, claim)
 		if err != nil {
 			return fmt.Errorf("subscribe %q: %w", claim, err)
 		}
-		w.claimLoops[claim] = l
+		w.claimLoops[claim] = w.startPullLoop(ctx, cons, rs)
 	}
 	return nil
 }
 
-func (w *Worker) subscribeClaim(ctx context.Context, ts jetstream.Stream, claim string, rs *runState) (*pullLoop, error) {
+// claimConsumer returns the claim's durable, creating it if it is missing.
+func (w *Worker) claimConsumer(ctx context.Context, ts jetstream.Stream, claim string) (jetstream.Consumer, error) {
 	cfg := jetstream.ConsumerConfig{
 		Durable:       claimDurable(claim),
 		FilterSubject: stream.TargetedTaskFilter(claim),
@@ -314,7 +318,7 @@ func (w *Worker) subscribeClaim(ctx context.Context, ts jetstream.Stream, claim 
 	if err != nil {
 		return nil, err
 	}
-	return w.startPullLoop(ctx, cons, rs), nil
+	return cons, nil
 }
 
 // configDrifted reports whether an existing durable's settings differ from

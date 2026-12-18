@@ -246,6 +246,7 @@ func newHarnessAckWait(t *testing.T, wait time.Duration) *harness {
 			StepHook:      wf.Hook(),
 			Middleware: []worker.Middleware{
 				wf.ContextMiddleware(),
+				leaseDeliveryMiddleware,
 				worker.Log(slog.New(slog.NewTextHandler(io.Discard, nil))),
 				worker.WithMetrics(m),
 			},
