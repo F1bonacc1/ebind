@@ -451,7 +451,7 @@ func (w *Worker) handle(ctx, leaseCtx context.Context, msg jetstream.Msg) {
 	}
 	t.WorkerID = w.opts.WorkerID
 
-	resp := task.Response{TaskID: t.ID, Attempts: t.Attempt}
+	resp := task.Response{TaskID: t.ID, EnqueuedAt: t.EnqueuedAt, Attempts: t.Attempt}
 
 	// From here on the delivery is held under a lease: heartbeats keep it
 	// from being redelivered while the handler and the StepHook run, and

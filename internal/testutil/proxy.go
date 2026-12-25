@@ -20,6 +20,7 @@ type Proxy struct {
 	ln     net.Listener
 	target string
 	frozen atomic.Bool
+	mute   atomic.Bool
 
 	mu     sync.Mutex
 	conns  []net.Conn
@@ -50,6 +51,11 @@ func (p *Proxy) URL() string { return "nats://" + p.ln.Addr().String() }
 // Freeze starts dropping all traffic on every current and future connection.
 func (p *Proxy) Freeze() { p.frozen.Store(true) }
 
+// DropReplies(true) drops only what the server sends, until DropReplies(false):
+// requests still reach the server and take effect, but their acks are lost.
+// The caller cannot tell that from a request that never arrived.
+func (p *Proxy) DropReplies(drop bool) { p.mute.Store(drop) }
+
 // Close stops the proxy and closes every relayed connection.
 func (p *Proxy) Close() {
 	p.mu.Lock()
@@ -78,8 +84,8 @@ func (p *Proxy) accept() {
 		if !p.track(client, server) {
 			return
 		}
-		go p.relay(server, client)
-		go p.relay(client, server)
+		go p.relay(server, client, p.frozen.Load)
+		go p.relay(client, server, func() bool { return p.frozen.Load() || p.mute.Load() })
 	}
 }
 
@@ -97,8 +103,8 @@ func (p *Proxy) track(conns ...net.Conn) bool {
 }
 
 // relay copies src to dst until either side fails, dropping what it reads
-// while frozen.
-func (p *Proxy) relay(dst, src net.Conn) {
+// while drop reports true.
+func (p *Proxy) relay(dst, src net.Conn, drop func() bool) {
 	defer func() {
 		_ = dst.Close()
 		_ = src.Close()
@@ -106,7 +112,7 @@ func (p *Proxy) relay(dst, src net.Conn) {
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := src.Read(buf)
-		if n > 0 && !p.frozen.Load() {
+		if n > 0 && !drop() {
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return
 			}

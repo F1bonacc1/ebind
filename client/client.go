@@ -21,7 +21,10 @@ type Client struct {
 	nc      *nats.Conn
 	js      jetstream.JetStream
 	id      string
-	waiters sync.Map // taskID -> chan *task.Response
+	timeout time.Duration // bounds one enqueue, retries included
+
+	waitersMu sync.Mutex
+	waiters   map[string][]*Future // by task ID
 
 	consumeCtx jetstream.ConsumeContext
 	closeOnce  sync.Once
@@ -31,7 +34,12 @@ type Client struct {
 type Options struct {
 	// ClientID scopes response subjects to this client. Defaults to a random uuid.
 	ClientID string
-	// DefaultTimeout is the context timeout used if Enqueue is called with context.Background.
+	// DefaultTimeout bounds one enqueue call. Within it, a publish that fails
+	// transiently (a lost ack, a stream leader change) is retried under the
+	// same task ID, so the task is stored once. Zero or less means
+	// DefaultEnqueueTimeout. Keep it below the task stream's DuplicateWindow
+	// (stream.Config, default 5m): JetStream recognizes a retry only within
+	// that window.
 	DefaultTimeout time.Duration
 }
 
@@ -43,12 +51,16 @@ func New(ctx context.Context, nc *nats.Conn, opts Options) (*Client, error) {
 	if opts.ClientID == "" {
 		opts.ClientID = uuid.NewString()
 	}
+	if opts.DefaultTimeout <= 0 {
+		opts.DefaultTimeout = DefaultEnqueueTimeout
+	}
 
 	c := &Client{
-		nc:     nc,
-		js:     js,
-		id:     opts.ClientID,
-		closed: make(chan struct{}),
+		nc:      nc,
+		js:      js,
+		id:      opts.ClientID,
+		timeout: opts.DefaultTimeout,
+		closed:  make(chan struct{}),
 	}
 
 	respStream, err := js.Stream(ctx, stream.ResponseStream)
@@ -95,15 +107,31 @@ func (c *Client) handleResponse(msg jetstream.Msg) {
 		_ = msg.Term()
 		return
 	}
-	if ch, ok := c.waiters.LoadAndDelete(resp.TaskID); ok {
-		if waiter, ok := ch.(chan *task.Response); ok {
-			waiter <- &resp
-		}
-	}
+	c.deliver(&resp)
 	_ = msg.Ack()
 }
 
 type EnqueueOptions struct {
+	// ID is the task's ID, for example an order number. Empty means a random
+	// one. Enqueuing again with the same ID, also from another process, adds
+	// no second task and gives a Future for the first one: retry with it when
+	// an enqueue failed or its outcome is unknown.
+	//
+	// JetStream recognizes a repeat for the task stream's DuplicateWindow
+	// (stream.Config, default 5m) after the first enqueue; later, the same ID
+	// is a new task. Within the window the first enqueue wins: a repeat with
+	// other arguments, or of another function, is dropped, so make the ID
+	// unique across functions. A repeat after the task has failed returns that
+	// failure and does not run it again.
+	//
+	// The response goes to the client that enqueued first. To get it after a
+	// restart, give the new client the same Options.ClientID, which no other
+	// running client may use; a client with another one gets
+	// ErrResponseUnavailable from the Future.
+	//
+	// Allowed characters: [-/_=a-zA-Z0-9], at most 256.
+	ID string
+
 	Deadline    time.Time // absolute deadline for handler execution
 	TraceCtx    map[string]string
 	RetryPolicy *task.RetryPolicy // per-task override; worker falls back to its Options defaults when nil
@@ -116,6 +144,11 @@ type EnqueueOptions struct {
 
 // Enqueue publishes a task. fn is a function reference used as type witness and name source.
 // args must match fn's signature (ctx is supplied automatically on the worker side).
+//
+// Transient publish failures are retried under one task ID until
+// Options.DefaultTimeout. An error after that can mean the task was stored and
+// only the ack was lost (the message says so): calling Enqueue again then makes
+// a second task. To retry safely, use EnqueueOpts with EnqueueOptions.ID.
 func Enqueue(c *Client, fn any, args ...any) (*Future, error) {
 	return EnqueueOpts(c, fn, EnqueueOptions{}, args...)
 }
@@ -137,7 +170,12 @@ func EnqueueOpts(c *Client, fn any, opts EnqueueOptions, args ...any) (*Future, 
 		return nil, fmt.Errorf("ebind: Enqueue %s: marshal args: %w", d.Name, err)
 	}
 
-	id := uuid.NewString()
+	id := opts.ID
+	if id == "" {
+		id = uuid.NewString()
+	} else if err := validateTaskID(id); err != nil {
+		return nil, fmt.Errorf("ebind: Enqueue %s: %w", d.Name, err)
+	}
 	t := task.Task{
 		ID:          id,
 		Name:        d.Name,
@@ -154,25 +192,24 @@ func EnqueueOpts(c *Client, fn any, opts EnqueueOptions, args ...any) (*Future, 
 		t.ReplyTo = stream.ResponseSubjectPrefix + c.id + "." + id
 	}
 
-	var fut *Future
-	if !opts.SkipResponse {
-		fut = &Future{id: id, ch: make(chan *task.Response, 1)}
-		c.waiters.Store(id, fut.ch)
-	}
-
 	body, err := json.Marshal(t)
 	if err != nil {
-		if !opts.SkipResponse {
-			c.waiters.Delete(id)
-		}
 		return nil, fmt.Errorf("ebind: Enqueue %s: marshal task: %w", d.Name, err)
 	}
 
-	ctx := context.Background()
-	subject := stream.TaskPublishSubject(d.Name, t.Target)
-	if _, err := c.js.Publish(ctx, subject, body, jetstream.WithMsgID(id)); err != nil {
-		if !opts.SkipResponse {
-			c.waiters.Delete(id)
+	var fut *Future
+	if !opts.SkipResponse {
+		fut = c.newFuture(id) // before the publish: the response may be quick
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	defer cancel()
+	ack, err := c.publishTask(ctx, id, stream.TaskPublishSubject(d.Name, t.Target), body)
+	if err == nil && ack.Duplicate && opts.ID != "" && fut != nil {
+		err = c.resolveDuplicate(ctx, fut, t.ReplyTo, ack.Sequence)
+	}
+	if err != nil {
+		if fut != nil {
+			c.dropWaiter(fut)
 		}
 		return nil, fmt.Errorf("ebind: Enqueue %s: publish: %w", d.Name, err)
 	}
@@ -216,8 +253,9 @@ func enqueueAsync(c *Client, fn any, opts EnqueueOptions, args ...any) (string, 
 	if err != nil {
 		return "", err
 	}
-	subject := stream.TaskPublishSubject(d.Name, t.Target)
-	if _, err := c.js.Publish(context.Background(), subject, body, jetstream.WithMsgID(id)); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	defer cancel()
+	if _, err := c.publishTask(ctx, id, stream.TaskPublishSubject(d.Name, t.Target), body); err != nil {
 		return "", fmt.Errorf("ebind: EnqueueAsync %s: publish: %w", d.Name, err)
 	}
 	return id, nil

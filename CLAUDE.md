@@ -69,6 +69,8 @@ task/
 
 client/
   client.go              Client.New, Enqueue, EnqueueOpts, response routing
+  publish.go             publishTask: same-ID publish retries bounded by Options.DefaultTimeout
+  task_id.go             EnqueueOptions.ID: validation, resolveDuplicate (Future of a repeated enqueue), waiter registry
   future.go              Future.Get + Await[T] generic helper
 
 worker/
@@ -164,6 +166,8 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/snapshot_test.go` (#44: contract on Mem, Nats, the Nats watch fallback and a store without `SnapshotDAG`; undecodable meta/step/signal names its key; >1024 subjects falls back; lagging replica retries, gives up without `ErrDAGNotFound`; no-responders retry; final meta ⇒ every step terminal under concurrent writes; `DAGInfo`/`Debug` error on an undecodable step). `snapshot_bench_test.go`: `BenchmarkDAGRead` (old list path vs Snapshot vs watch)
   - `workflow/dynamic_finalize_test.go` (#62: a store whose `ListSteps` lists keys, then lets a step add a child and end, then reads values; step-added event, `maybeFinalize`, `decideExit` and the sweep's paused case never end the DAG with the child pending; `settledSteps`)
 - **Integration** — real in-process NATS via `embed.StartNode`:
+  - `client/enqueue_test.go` (lost ack via `testutil.Proxy.DropReplies` stores the task once and its Future resolves; stream back before the timeout; DefaultTimeout bounds the call; closed connection and Client.Close end it early)
+  - `client/enqueue_id_test.go` (caller IDs: a repeat after a timeout, after the task finished and after a restart gets the first task's result; another client gets ErrResponseUnavailable; an ID reused after the window never returns the old result; 40 concurrent callers run the handler once; invalid IDs)
   - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, input contract (round trip, rejected create writes none, recreate after delete; Nats: a leftover input key conflicts, a `p.step.q` input never overwrites step `q.input` of `p`), 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete; exclusive key claims: stale claim writes nothing, takeover, CAS delete, no revision reuse after delete, takeover over a pinned ID's tombstones, key records never listed as DAGs)
   - `workflow/exclusive_nats_test.go` (Submit races on one key through NatsStore: first claim and takeover; delete + pinned resubmit)
   - `workflow/store_noresponders_test.go` (CreateDAG and CompleteStep retry `no responders` while the KV stream has no subjects, give up after `noRespondersRetryFor`, never retry an uncertain commit)
@@ -186,6 +190,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `e2e/exit_handler_e2e_test.go` (KV stream leader killed between the last step's completion and the exit dispatch, natural end and after Cancel: the exit handler runs exactly once with the right outcome)
   - `e2e/control_ops_e2e_test.go` (back-to-back Submit/Pause/Resume/Cancel/Signal at R=3 read their own writes)
   - `e2e/snapshot_e2e_test.go` (#44 at R=3 with a follower restart: final meta ⇒ every step terminal from every node; read right after each create never `ErrDAGNotFound`; `BenchmarkSnapshotCluster`)
+  - `e2e/enqueue_failover_e2e_test.go` (enqueue with no caller retry across 3 kills of the task stream's leader: no call fails, every task is stored once, also when a caller enqueues its own ID twice)
   - `e2e/lease_e2e_test.go` (heartbeat lease across a kill of the worker's node and of its consumer leader; dead-worker takeover)
   - The nightly runs them with `make test-e2e-patched`: nats-server with `e2e/patches/*.patch` applied (`e2e/patches/apply.sh` copies the module, patches it, and points an alternate go.mod at it via `-modfile`). Each patch fixes a race that is nats-server's own (nats-io/nats-server#8859: `applyStreamMsgOp` reads a map unlocked) and that `-race` would otherwise report. ebind's go.mod, `make test`, PR CI and users keep the stock server. A patch that stops applying after a nats-server bump fails the nightly on purpose: delete it if the upstream issue is fixed, else regenerate it. Never move a patch into go.mod: a `replace` there doesn't reach ebind's users.
 
@@ -294,6 +299,37 @@ rolling upgrade, shorten it only after every worker heartbeats.
 
 ### Dedupe window
 JetStream dedupe uses `Nats-Msg-Id`. For ad-hoc `client.Enqueue`, the ID is the task's uuid. For DAG steps enqueued by the scheduler, the ID is `<dag_id>:<step_id>` — this protects against duplicate-enqueues during scheduler races. The default dedupe window is **5 minutes**; long-polling tests should keep that in mind.
+
+### Enqueue retries under one task ID
+A lost publish ack looks the same as a publish that never arrived, and every
+`Enqueue` call makes a new uuid, so a caller's own retry stores a second task
+that JetStream cannot recognize. `client.publishTask` therefore retries inside
+the call, always with the same `Nats-Msg-Id`, until `Options.DefaultTimeout`
+(default 10s). Invariants:
+- **Never generate the ID inside the retry loop.**
+- **`duplicate message id is in process` (10158) is retried, not returned**: it
+  means our own earlier attempt is still committing.
+- Only listed transient errors are retried (`retryablePublish`); a closed
+  connection or a refused message fails at once. Client.Close ends the loop.
+- An error after a lost ack says the task may have been stored. The timeout
+  must stay below the stream's `DuplicateWindow`.
+
+### Caller task IDs: a repeat's Future is settled from the stored state
+`EnqueueOptions.ID` lets a caller repeat an enqueue after the timeout or a
+restart. JetStream drops the repeat, so the queued task is the first one, with
+the first one's `ReplyTo`; a Future that only waits could hang forever.
+`resolveDuplicate` settles it. Invariants:
+- **Order: register the waiter, read the queue, then read the stored
+  response.** The worker publishes the response before it acks, so a task that
+  has left the queue has its response stored already, if there is one. Never
+  ack before `publishResponse`.
+- **Another client's response is `ErrResponseUnavailable`, never a hang.** The
+  same `Options.ClientID` after a restart gets the response.
+- **`Response.EnqueuedAt` identifies the run.** Responses (1h) outlive the
+  dedupe window (5m), so a reused ID can find the previous task's response.
+- **No `:` in a caller's ID**: `<dag_id>:<step_id>` is a DAG step's msg ID in
+  the same stream, and a match would make JetStream drop the step.
+- Several Futures may wait for one ID; `deliver` resolves all of them.
 
 ### Scheduler serialization
 Within one scheduler instance, `mu` serializes event handling. Across instances, JetStream's durable consumer gives one delivery per event. The `LeaderElector` adds a third guard (non-leaders Nak) but is not required for correctness — KV CAS + dedupe suffice.
