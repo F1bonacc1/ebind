@@ -195,7 +195,7 @@ func (s *Scheduler) sweep(ctx context.Context) error {
 			// D-16: Recovery for leader crash while pausing — transition to
 			// paused. Re-fence first so dynamically-added stragglers are held
 			// and the in-flight decision is made on a fresh, stable view.
-			inFlight, err := fencePendingSteps(ctx, s.wf.Store, dag.ID)
+			inFlight, err := fencePendingSteps(ctx, s.wf.Store, dag.ID, true)
 			if err != nil || inFlight {
 				continue // still draining (or transient error); retry next sweep
 			}
@@ -397,7 +397,7 @@ func (s *Scheduler) onCompleted(ctx context.Context, state *DAGState, ev Event) 
 		// Re-fence before declaring quiescence: steps added dynamically during
 		// the drain get held here, and the fresh observation (not the stale
 		// event-time snapshot) decides whether the drain is complete.
-		inFlight, err := fencePendingSteps(ctx, s.wf.Store, state.Meta.ID)
+		inFlight, err := fencePendingSteps(ctx, s.wf.Store, state.Meta.ID, true)
 		if err != nil {
 			return err
 		}

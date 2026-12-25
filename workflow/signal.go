@@ -41,7 +41,7 @@ func Signal(ctx context.Context, wf *Workflow, dagID, name string, payload any) 
 	if isReservedSignal(name) {
 		return false, fmt.Errorf("workflow: signal name %q is reserved (prefix %q)", name, reservedSignalPrefix)
 	}
-	meta, _, err := wf.Store.GetMeta(ctx, dagID)
+	meta, _, err := wf.Store.GetMetaLatest(ctx, dagID)
 	if err != nil {
 		return false, err
 	}

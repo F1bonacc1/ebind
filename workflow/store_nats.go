@@ -198,6 +198,23 @@ func (s *NatsStore) GetStep(ctx context.Context, dagID, stepID string) (StepReco
 	return rec, entry.Revision(), nil
 }
 
+// GetStepLatest reads a step record through the stream leader (leaderMsg),
+// never a direct get, so it reflects every committed write.
+func (s *NatsStore) GetStepLatest(ctx context.Context, dagID, stepID string) (StepRecord, uint64, error) {
+	val, seq, live, err := s.leaderMsg(ctx, kvSubjectPrefix+stepKey(dagID, stepID))
+	if err != nil {
+		return StepRecord{}, 0, err
+	}
+	if !live {
+		return StepRecord{}, 0, ErrStepNotFound
+	}
+	var rec StepRecord
+	if err := json.Unmarshal(val, &rec); err != nil {
+		return StepRecord{}, 0, err
+	}
+	return rec, seq, nil
+}
+
 func (s *NatsStore) PutStep(ctx context.Context, dagID, stepID string, rec StepRecord, expectedRev uint64) (uint64, error) {
 	data, err := json.Marshal(rec)
 	if err != nil {

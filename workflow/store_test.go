@@ -14,6 +14,7 @@ import (
 func runStoreContract(t *testing.T, newStore func(t *testing.T) StateStore) {
 	runWatchDAGContract(t, newStore)
 	runGetMetaLatestContract(t, newStore)
+	runGetStepLatestContract(t, newStore)
 	runCreateDAGContract(t, newStore)
 	runCompleteStepContract(t, newStore)
 
@@ -401,6 +402,43 @@ func runGetMetaLatestContract(t *testing.T, newStore func(t *testing.T) StateSto
 		}
 	})
 
+}
+
+// runGetStepLatestContract is runGetMetaLatestContract for step records.
+func runGetStepLatestContract(t *testing.T, newStore func(t *testing.T) StateStore) {
+	t.Run("GetStepLatest_CASUsableRevision", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		if _, _, err := s.GetStepLatest(ctx, "d", "a"); !errors.Is(err, ErrStepNotFound) {
+			t.Fatalf("missing: got %v, want ErrStepNotFound", err)
+		}
+		rec := StepRecord{DAGID: "d", StepID: "a", Status: StatusPending}
+		rev, err := s.PutStep(ctx, "d", "a", rec, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.Held = true
+		if rev, err = s.PutStep(ctx, "d", "a", rec, rev); err != nil {
+			t.Fatal(err)
+		}
+		got, latestRev, err := s.GetStepLatest(ctx, "d", "a")
+		if err != nil || !got.Held || latestRev != rev {
+			t.Fatalf("latest = %+v rev %d, %v; want held at rev %d", got, latestRev, err, rev)
+		}
+		if _, err := s.PutStep(ctx, "d", "a", got, latestRev); err != nil {
+			t.Fatalf("CAS from GetStepLatest revision: %v", err)
+		}
+		if err := s.DeleteStep(ctx, "d", "a"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.GetStepLatest(ctx, "d", "a"); !errors.Is(err, ErrStepNotFound) {
+			t.Fatalf("deleted: got %v, want ErrStepNotFound", err)
+		}
+	})
+}
+
+func TestNatsStore_GetStepLatestContract(t *testing.T) {
+	runGetStepLatestContract(t, func(t *testing.T) StateStore { return newTestNatsStore(t) })
 }
 
 func TestNatsStore_GetMetaLatestContract(t *testing.T) {

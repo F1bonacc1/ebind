@@ -58,7 +58,7 @@ func Cancel(ctx context.Context, wf *Workflow, dagID string) error {
 // caller still runs the step sweep. It returns the meta as written or found.
 func cancelMeta(ctx context.Context, wf *Workflow, dagID string) (DAGMeta, bool, error) {
 	for attempt := 0; attempt < 5; attempt++ {
-		meta, rev, err := wf.Store.GetMeta(ctx, dagID)
+		meta, rev, err := wf.Store.GetMetaLatest(ctx, dagID)
 		if err != nil {
 			return DAGMeta{}, false, err
 		}
@@ -96,7 +96,7 @@ func cancelMeta(ctx context.Context, wf *Workflow, dagID string) (DAGMeta, bool,
 // steps are left as they are. It returns the record as it now is.
 func cancelStep(ctx context.Context, wf *Workflow, dagID, stepID string) (StepRecord, error) {
 	for attempt := 0; attempt < 5; attempt++ {
-		rec, rev, err := wf.Store.GetStep(ctx, dagID, stepID)
+		rec, rev, err := wf.Store.GetStepLatest(ctx, dagID, stepID)
 		if err != nil {
 			return StepRecord{}, err
 		}
