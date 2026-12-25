@@ -21,7 +21,8 @@ type Client struct {
 	nc      *nats.Conn
 	js      jetstream.JetStream
 	id      string
-	waiters sync.Map // taskID -> chan *task.Response
+	timeout time.Duration // bounds one enqueue, retries included
+	waiters sync.Map      // taskID -> chan *task.Response
 
 	consumeCtx jetstream.ConsumeContext
 	closeOnce  sync.Once
@@ -31,7 +32,12 @@ type Client struct {
 type Options struct {
 	// ClientID scopes response subjects to this client. Defaults to a random uuid.
 	ClientID string
-	// DefaultTimeout is the context timeout used if Enqueue is called with context.Background.
+	// DefaultTimeout bounds one enqueue call. Within it, a publish that fails
+	// transiently (a lost ack, a stream leader change) is retried under the
+	// same task ID, so the task is stored once. Zero or less means
+	// DefaultEnqueueTimeout. Keep it below the task stream's DuplicateWindow
+	// (stream.Config, default 5m): JetStream recognizes a retry only within
+	// that window.
 	DefaultTimeout time.Duration
 }
 
@@ -43,12 +49,16 @@ func New(ctx context.Context, nc *nats.Conn, opts Options) (*Client, error) {
 	if opts.ClientID == "" {
 		opts.ClientID = uuid.NewString()
 	}
+	if opts.DefaultTimeout <= 0 {
+		opts.DefaultTimeout = DefaultEnqueueTimeout
+	}
 
 	c := &Client{
-		nc:     nc,
-		js:     js,
-		id:     opts.ClientID,
-		closed: make(chan struct{}),
+		nc:      nc,
+		js:      js,
+		id:      opts.ClientID,
+		timeout: opts.DefaultTimeout,
+		closed:  make(chan struct{}),
 	}
 
 	respStream, err := js.Stream(ctx, stream.ResponseStream)
@@ -116,6 +126,11 @@ type EnqueueOptions struct {
 
 // Enqueue publishes a task. fn is a function reference used as type witness and name source.
 // args must match fn's signature (ctx is supplied automatically on the worker side).
+//
+// Transient publish failures are retried under one task ID until
+// Options.DefaultTimeout. An error after that can mean the task was stored and
+// only the ack was lost (the message says so): calling Enqueue again then makes
+// a second task.
 func Enqueue(c *Client, fn any, args ...any) (*Future, error) {
 	return EnqueueOpts(c, fn, EnqueueOptions{}, args...)
 }
@@ -168,9 +183,7 @@ func EnqueueOpts(c *Client, fn any, opts EnqueueOptions, args ...any) (*Future, 
 		return nil, fmt.Errorf("ebind: Enqueue %s: marshal task: %w", d.Name, err)
 	}
 
-	ctx := context.Background()
-	subject := stream.TaskPublishSubject(d.Name, t.Target)
-	if _, err := c.js.Publish(ctx, subject, body, jetstream.WithMsgID(id)); err != nil {
+	if err := c.publishTask(id, stream.TaskPublishSubject(d.Name, t.Target), body); err != nil {
 		if !opts.SkipResponse {
 			c.waiters.Delete(id)
 		}
@@ -216,8 +229,7 @@ func enqueueAsync(c *Client, fn any, opts EnqueueOptions, args ...any) (string, 
 	if err != nil {
 		return "", err
 	}
-	subject := stream.TaskPublishSubject(d.Name, t.Target)
-	if _, err := c.js.Publish(context.Background(), subject, body, jetstream.WithMsgID(id)); err != nil {
+	if err := c.publishTask(id, stream.TaskPublishSubject(d.Name, t.Target), body); err != nil {
 		return "", fmt.Errorf("ebind: EnqueueAsync %s: publish: %w", d.Name, err)
 	}
 	return id, nil
