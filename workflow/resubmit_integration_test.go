@@ -220,6 +220,55 @@ func TestIntegration_PinnedDAG_LeftoverTaskDoesNotCompleteResubmittedStep(t *tes
 	}
 }
 
+// Sweeps of several schedulers send the task of a running step again. In a
+// resubmitted DAG it must be recognized as the step's own task, and not run
+// the step twice.
+func TestIntegration_PinnedDAG_SweepDoesNotRunResubmittedStepTwice(t *testing.T) {
+	h := setupWorkerOnly(t)
+	resetResubmitProbe()
+	task.MustRegister(h.reg, hResubSlow)
+	task.MustRegister(h.reg, hResubRoot)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	startSchedulers := func() {
+		for range 3 {
+			wf := h.newProcess(t)
+			go func() { _ = wf.RunScheduler(ctx) }()
+		}
+	}
+	startSchedulers()
+
+	first := workflow.New(workflow.WithDAGID("pinned"))
+	first.Step("slow", hResubSlow, 2)
+	if err := first.Submit(ctx, h.wf); err != nil {
+		t.Fatal(err)
+	}
+	waitResubmitted(t, h, first.ID(), 1)
+	if err := workflow.DeleteDAG(ctx, h.wf, first.ID()); err != nil {
+		t.Fatal(err)
+	}
+
+	second := workflow.New(workflow.WithDAGID("pinned"))
+	slow := second.Step("slow", hResubSlow, 1)
+	second.Step("next", hResubRoot, slow.Ref())
+	if err := second.Submit(ctx, h.wf); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-resubmitProbe.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resubmitted DAG's step did not start")
+	}
+	startSchedulers()       // none of these knows that the step has a task
+	time.Sleep(time.Second) // several sweeps each
+	close(resubmitProbe.release)
+	waitResubmitted(t, h, second.ID(), 2)
+	want := []string{"root(1)", "slow(1)", "slow(2)"}
+	if got := resubmitRuns(); !slices.Equal(got, want) {
+		t.Errorf("handler runs = %v, want %v", got, want)
+	}
+}
+
 // waitTaskStreamEmpty waits until every stored task was settled.
 func waitTaskStreamEmpty(t *testing.T, h *wfHarness) {
 	t.Helper()

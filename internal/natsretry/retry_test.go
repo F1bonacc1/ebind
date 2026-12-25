@@ -1,4 +1,4 @@
-package client
+package natsretry
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-func TestPublishErrorClasses(t *testing.T) {
+func TestErrorClasses(t *testing.T) {
 	api := func(code int, ec jetstream.ErrorCode) error {
 		// As jetstream.Publish wraps a server error.
 		return fmt.Errorf("nats: %w", &jetstream.APIError{Code: code, ErrorCode: ec})
@@ -33,8 +33,8 @@ func TestPublishErrorClasses(t *testing.T) {
 		{"insufficient resources", api(503, 10023), false, false},
 		{"other", errors.New("boom"), false, false},
 	} {
-		if got := retryablePublish(tc.err); got != tc.retry {
-			t.Errorf("%s: retryablePublish = %v, want %v", tc.name, got, tc.retry)
+		if got := retryable(tc.err); got != tc.retry {
+			t.Errorf("%s: retryable = %v, want %v", tc.name, got, tc.retry)
 		}
 		if got := outcomeUnknown(tc.err); got != tc.unknown {
 			t.Errorf("%s: outcomeUnknown = %v, want %v", tc.name, got, tc.unknown)

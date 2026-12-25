@@ -475,7 +475,7 @@ See [CLAUDE.md](./CLAUDE.md) for the full architectural walk-through.
 | Hung handlers | Not covered by heartbeats (the process is alive); bound them with a task `Deadline` |
 | Graceful shutdown | `worker.Run(ctx)` drains in-flight on ctx-cancel (configurable grace) |
 | HA | 3-node embedded cluster with `Replicas: 3` streams & KV |
-| Stranded DAG recovery | `Scheduler` sweep on `LeaderElector` false→true edge |
+| Stranded DAG recovery | `Scheduler` sweep on `LeaderElector` false→true edge and every `Workflow.SweepInterval` (default 60 s). A step whose scheduler died before publishing its task is recovered if a sweep runs within 4 min of the crash (4/5 of `stream.Config.DuplicateWindow`) |
 
 **Shortening `AckWait`.** `AckWait` is a setting of the shared consumer, so a
 worker that starts with a new value changes it for every worker on that

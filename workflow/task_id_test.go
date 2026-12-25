@@ -25,6 +25,18 @@ func (c *captureEnq) taskIDs(stepID string) []string {
 	return ids
 }
 
+// recordingEnq records every send, re-sends by the sweep included, and drops
+// nothing: whether JetStream would is what the recorded IDs tell.
+type recordingEnq struct{ captureEnq }
+
+func (e *recordingEnq) Resend(ctx context.Context, t task.Task) (bool, error) {
+	return false, e.Enqueue(ctx, t)
+}
+
+func (e *recordingEnq) DedupeWindow(context.Context) (time.Duration, error) {
+	return 5 * time.Minute, nil
+}
+
 // dispatchFrom runs one scheduler pass over a state read earlier, the way a
 // second scheduler does when it loses a race.
 func dispatchFrom(t *testing.T, wf *Workflow, state *DAGState, stepIDs ...string) {
@@ -179,8 +191,8 @@ func TestTaskID_DynamicStepInheritsRun(t *testing.T) {
 // "Older release" is a process that rewrites a record without task_id.
 func TestTaskID_EveryDispatchOfAStepAgrees(t *testing.T) {
 	ctx := context.Background()
-	newDAG := func(t *testing.T) (*Workflow, *captureEnq) {
-		enq := &captureEnq{}
+	newDAG := func(t *testing.T) (*Workflow, *recordingEnq) {
+		enq := &recordingEnq{}
 		wf := NewWorkflow(NewMemStore(), NewMemBus(), enq)
 		d := New(WithDAGID("pin"))
 		d.Step("root", noopA, 1)
@@ -191,7 +203,7 @@ func TestTaskID_EveryDispatchOfAStepAgrees(t *testing.T) {
 		}
 		return wf, enq
 	}
-	assertOneID := func(t *testing.T, enq *captureEnq, stepID string, sends int) string {
+	assertOneID := func(t *testing.T, enq *recordingEnq, stepID string, sends int) string {
 		t.Helper()
 		ids := enq.taskIDs(stepID)
 		if len(ids) != sends || len(slices.Compact(slices.Clone(ids))) != 1 {
@@ -220,20 +232,40 @@ func TestTaskID_EveryDispatchOfAStepAgrees(t *testing.T) {
 		assertOneID(t, enq, "root", 2)
 	})
 
-	t.Run("a scheduler of an older release first", func(t *testing.T) {
+	t.Run("the sweep after Submit and a scheduler", func(t *testing.T) {
 		wf, enq := newDAG(t)
-		late := loadTestState(t, wf, "pin") // still has the task ID
+		dispatchFrom(t, wf, loadTestState(t, wf, "pin"), "gated")
+		mustSweep(t, &Scheduler{wf: wf})
+		assertOneID(t, enq, "root", 2)
+		assertOneID(t, enq, "gated", 2)
+	})
+
+	oldDispatch := func(t *testing.T, wf *Workflow, enq *recordingEnq) {
+		t.Helper()
 		rec, rev, err := wf.Store.GetStep(ctx, "pin", "gated")
 		if err != nil {
 			t.Fatal(err)
 		}
-		rec.Status = StatusRunning
+		rec.Status, rec.StartedAt = StatusRunning, time.Now().UTC()
 		rec.TaskID = ""
 		if _, err := wf.Store.PutStep(ctx, "pin", "gated", rec, rev); err != nil {
 			t.Fatal(err)
 		}
 		_ = enq.Enqueue(ctx, task.Task{ID: "pin:gated", DAGID: "pin", StepID: "gated"})
+	}
+
+	t.Run("a scheduler after one of an older release", func(t *testing.T) {
+		wf, enq := newDAG(t)
+		late := loadTestState(t, wf, "pin") // still has the task ID
+		oldDispatch(t, wf, enq)
 		dispatchFrom(t, wf, late, "gated")
+		assertOneID(t, enq, "gated", 2)
+	})
+
+	t.Run("the sweep after a scheduler of an older release", func(t *testing.T) {
+		wf, enq := newDAG(t)
+		oldDispatch(t, wf, enq)
+		mustSweep(t, &Scheduler{wf: wf})
 		assertOneID(t, enq, "gated", 2)
 	})
 }
