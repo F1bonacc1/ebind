@@ -45,10 +45,20 @@ type wfHarness struct {
 	wf     *workflow.Workflow
 	reg    *task.Registry
 	worker *worker.Worker
+	runCtx context.Context // of the worker and the scheduler; ends with cancel
 	cancel context.CancelFunc
 }
 
 func setup(t *testing.T) *wfHarness {
+	t.Helper()
+	h := setupWorkerOnly(t)
+	go func() { _ = h.wf.RunScheduler(h.runCtx) }()
+	time.Sleep(200 * time.Millisecond) // allow the consumer to bind
+	return h
+}
+
+// setupWorkerOnly is setup with no scheduler running.
+func setupWorkerOnly(t *testing.T) *wfHarness {
 	t.Helper()
 	storeDir, err := os.MkdirTemp("", "ebind-wf-*")
 	if err != nil {
@@ -99,10 +109,9 @@ func setup(t *testing.T) *wfHarness {
 		t.Fatal(err)
 	}
 	go func() { _ = w.Run(runCtx) }()
-	go func() { _ = wf.RunScheduler(runCtx) }()
 	time.Sleep(200 * time.Millisecond) // allow consumers to bind
 
-	return &wfHarness{nc: nc, js: js, wf: wf, reg: reg, worker: w, cancel: runCancel}
+	return &wfHarness{nc: nc, js: js, wf: wf, reg: reg, worker: w, runCtx: runCtx, cancel: runCancel}
 }
 
 // --- Handler library for integration tests ---
