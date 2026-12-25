@@ -104,6 +104,7 @@ workflow/
   events_nats.go         JetStream events impl
   enqueuer.go            Enqueuer + LeaderElector interfaces
   enqueuer_nats.go       JetStream task enqueuer
+  task_id.go             a step's task ID (its Nats-Msg-Id): StepRecord.TaskID, stepTaskID, ownsTask
   workflow.go            Workflow coordinator struct; SubmitHook + UseSubmitHook
   nats.go                NewFromNATS convenience constructor
   step.go                Step + StepOption
@@ -154,6 +155,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/release_step_test.go`, `workflow/start_paused_test.go`, `workflow/wait_breakpoint_test.go`, `workflow/matcher_gate_test.go`, `workflow/submit_hook_test.go`
   - `workflow/breakpoint_runtime_test.go` (arm/disarm, fence tokens, stale-meta stores, sweep repair), `workflow/breakpoint_race_test.go` (arm vs. completion, 500 interleavings)
   - `workflow/signal_test.go` (pure gate/ResolveArgs tests + fakes-driven Signal/scheduler tests)
+  - `workflow/task_id_test.go` (step task IDs: default form for a generated DAG ID, one run per Submit call of a pinned one, inherited by dynamic steps; Submit, a second scheduler and an older release's scheduler all send one ID; the hook ignores a deleted DAG's task, also behind a lagging replica)
   - `workflow/scope_test.go` (scope prefixing/nesting, scope option order, scope-name and step-ID validation, nothing persisted on rejection)
   - `workflow/control_stale_test.go` (Pause/Resume/Cancel/Signal against a replica behind the leader: right after each other and right after Submit, meta and steps lagging separately; an unknown DAG is still `ErrDAGNotFound`)
   - `workflow/submit_atomic_test.go` (create failure, lost commit reply + retry, ctx canceled before/after commit, root enqueue failure, size limit)
@@ -171,6 +173,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/store_create_test.go` (CreateDAG contract on Mem + Nats, input contract (round trip, rejected create writes none, recreate after delete; Nats: a leftover input key conflicts, a `p.step.q` input never overwrites step `q.input` of `p`), 1000-message cap, >50 concurrent batches, same-ID race, disabled flag, pinned ID after delete; exclusive key claims: stale claim writes nothing, takeover, CAS delete, no revision reuse after delete, takeover over a pinned ID's tombstones, key records never listed as DAGs)
   - `workflow/exclusive_nats_test.go` (Submit races on one key through NatsStore: first claim and takeover; delete + pinned resubmit)
   - `workflow/store_noresponders_test.go` (CreateDAG and CompleteStep retry `no responders` while the KV stream has no subjects, give up after `noRespondersRetryFor`, never retry an uncertain commit)
+  - `workflow/resubmit_integration_test.go` (a pinned DAG deleted and resubmitted inside the dedupe window: every step runs once per submission; a task the deleted DAG left running does not complete the new DAG's step)
   - `workflow/dynamic_finalize_integration_test.go` (#62: chains of 30 dynamic steps, each adding the next, with and without an exit handler: every DAG ends done with every step done)
   - `workflow/input_integration_test.go` (#46: a root and a dynamic step read the input from context, `DeleteDAG` removes the key, the input survives a server restart)
   - `workflow/exit_handler_integration_test.go` (Cancel while a step runs: the exit handler runs once after it, the DAG is finalizing meanwhile, the exclusive key is held until the DAG is final)
@@ -298,7 +301,39 @@ AckWait is a consumer setting shared by every worker on a durable: in a
 rolling upgrade, shorten it only after every worker heartbeats.
 
 ### Dedupe window
-JetStream dedupe uses `Nats-Msg-Id`. For ad-hoc `client.Enqueue`, the ID is the task's uuid. For DAG steps enqueued by the scheduler, the ID is `<dag_id>:<step_id>` — this protects against duplicate-enqueues during scheduler races. The default dedupe window is **5 minutes**; long-polling tests should keep that in mind.
+JetStream dedupe uses `Nats-Msg-Id`. For ad-hoc `client.Enqueue`, the ID is the task's uuid. For DAG steps, the ID is `<dag_id>:<step_id>`, or `<dag_id>:<step_id>:<run>` in a DAG with a pinned ID (next section) — this protects against duplicate-enqueues during scheduler races. The default dedupe window is **5 minutes**; long-polling tests should keep that in mind.
+
+### A step's task ID is on its record
+Every dispatch of one step must send the same ID, or the step runs twice. Two
+DAGs must never share one, or JetStream drops the second one's task and its
+step stays `running` forever: that happened to a DAG with a pinned ID
+(`WithDAGID`) deleted and resubmitted inside the dedupe window. So Submit gives
+each step of a pinned DAG a `StepRecord.TaskID` that ends in a run, a uuid per
+Submit call. Invariants (`workflow/task_id.go`):
+- **Dispatch the ID of the stored record** (`writeStatus` returns it), never
+  one from a record read before the step became `running`, and never one
+  derived from the meta. A scheduler older than the field sends the default ID
+  and drops `task_id` when it marks the step running, because it rewrites the
+  record without it. So the stored record names the ID in use in a mixed
+  deployment too; the scheduler's own earlier read does not.
+- **The run is not `DAGMeta.SubmitID`.** DAGs already in the store have a
+  SubmitID and tasks sent under the default ID, so deriving the ID from it
+  would send their steps a second time. It is also the same for every Submit of
+  one `*DAG`: after `ErrSubmitUncertain`, `DeleteDAG` and another Submit, the
+  tasks would be dropped again.
+- **Generated DAG IDs keep the default form.** They can't be reused, and older
+  schedulers derive the same ID.
+- **A dynamic step takes the run of the task that adds it** (`taskRun`), not of
+  the meta, which is a direct get.
+- **The hook records only the step's own task** (`ownsTask`): a task the
+  deleted DAG left behind would complete the new DAG's step with the old
+  result. On a mismatch it asks the leader before it drops the outcome.
+- **Rolling upgrade**: the fix works once the submitters and every worker have
+  it. Until then a resubmit inside the window can still hang, and a step of a
+  pinned DAG can run twice if an older scheduler finds it already marked
+  running by a newer process between its own read and its write. A scheduler that sends *running* steps again must read `TaskID`:
+  a release that does so without this field would run the steps of pinned DAGs
+  twice next to a newer one.
 
 ### Enqueue retries under one task ID
 A lost publish ack looks the same as a publish that never arrived, and every
@@ -327,8 +362,9 @@ the first one's `ReplyTo`; a Future that only waits could hang forever.
   same `Options.ClientID` after a restart gets the response.
 - **`Response.EnqueuedAt` identifies the run.** Responses (1h) outlive the
   dedupe window (5m), so a reused ID can find the previous task's response.
-- **No `:` in a caller's ID**: `<dag_id>:<step_id>` is a DAG step's msg ID in
-  the same stream, and a match would make JetStream drop the step.
+- **No `:` in a caller's ID**: every DAG step's msg ID has one
+  (`<dag_id>:<step_id>`, or that and `:<run>`) in the same stream, and a match
+  would make JetStream drop the step.
 - Several Futures may wait for one ID; `deliver` resolves all of them.
 
 ### Scheduler serialization

@@ -479,11 +479,13 @@ func (s *Scheduler) enqueueReady(ctx context.Context, state *DAGState, ready []s
 		return err
 	}
 	for _, id := range ready {
-		rec := state.Steps[id]
 		// Transition to running in the store (CAS). If a concurrent writer
 		// (e.g. workflow.Cancel) already wrote a terminal status, we must not
-		// enqueue the step — our snapshot of rec is stale.
-		if err := s.persistStatus(ctx, state.Meta.ID, id, StatusRunning); err != nil {
+		// enqueue the step — our snapshot of it is stale. Dispatch the record
+		// as stored, not the snapshot: it holds the task ID that any other
+		// dispatcher of this step uses.
+		rec, err := s.writeStatus(ctx, state.Meta.ID, id, StatusRunning)
+		if err != nil {
 			if errors.Is(err, errStepNotEnqueueable) {
 				continue
 			}
@@ -492,7 +494,6 @@ func (s *Scheduler) enqueueReady(ctx context.Context, state *DAGState, ready []s
 		// Keep the in-memory view in step with the write: a later
 		// ReadyToRun in the same pass (advanceExit) must not dispatch the
 		// step again.
-		rec.Status = StatusRunning
 		state.Steps[id] = rec
 		var rawArgs []json.RawMessage
 		if err := json.Unmarshal(rec.ArgsJSON, &rawArgs); err != nil {
@@ -544,16 +545,23 @@ func (s *Scheduler) snapshotUpstream(ctx context.Context, state *DAGState) (map[
 // step-level pause fence) — callers must treat this as "don't enqueue" (or,
 // for a cascade skip, "already ended") rather than a silent no-op.
 func (s *Scheduler) persistStatus(ctx context.Context, dagID, stepID string, status StepStatus) error {
+	_, err := s.writeStatus(ctx, dagID, stepID, status)
+	return err
+}
+
+// writeStatus is persistStatus, and returns the record as stored: as written
+// by this call, or as found if it already had status.
+func (s *Scheduler) writeStatus(ctx context.Context, dagID, stepID string, status StepStatus) (StepRecord, error) {
 	for attempt := 0; attempt < 5; attempt++ {
 		rec, rev, err := s.wf.Store.GetStep(ctx, dagID, stepID)
 		if err != nil {
-			return err
+			return StepRecord{}, err
 		}
 		if rec.Status == status {
-			return nil // already set
+			return rec, nil // already set
 		}
 		if rec.Held && status == StatusRunning {
-			return errStepNotEnqueueable
+			return StepRecord{}, errStepNotEnqueueable
 		}
 		if status == StatusRunning && len(rec.BPFence) > 0 {
 			// The breakpoint dispatch guard. A runtime arm that wrote its
@@ -561,17 +569,17 @@ func (s *Scheduler) persistStatus(ctx context.Context, dagID, stepID string, sta
 			// step running and reports it Missed.
 			live, err := liveFenceTokens(ctx, s.wf.Store, dagID, rec)
 			if err != nil {
-				return err
+				return StepRecord{}, err
 			}
 			if len(live) > 0 {
-				return errStepNotEnqueueable
+				return StepRecord{}, errStepNotEnqueueable
 			}
 			rec.BPFence = nil // every token was void (released); drop them
 		}
 		if rec.IsTerminal() {
 			// Terminal is final, skipped included: a cascade computed from a
 			// stale in-memory state must not turn a done step into skipped.
-			return errStepNotEnqueueable
+			return StepRecord{}, errStepNotEnqueueable
 		}
 		rec.Status = status
 		if status == StatusRunning && rec.StartedAt.IsZero() {
@@ -579,13 +587,13 @@ func (s *Scheduler) persistStatus(ctx context.Context, dagID, stepID string, sta
 		}
 		_, err = s.wf.Store.PutStep(ctx, dagID, stepID, rec, rev)
 		if err == nil {
-			return nil
+			return rec, nil
 		}
 		if !errors.Is(err, ErrStaleRevision) {
-			return err
+			return StepRecord{}, err
 		}
 	}
-	return ErrStaleRevision
+	return StepRecord{}, ErrStaleRevision
 }
 
 // persistSkipped writes a cascade skip. A step whose stored record is already

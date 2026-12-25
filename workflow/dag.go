@@ -23,8 +23,10 @@ func WithRetry(p task.RetryPolicy) DAGOption {
 	return func(d *DAG) { pc := p; d.defaultPolicy = &pc }
 }
 
-// WithDAGID pins an explicit DAG ID (otherwise a uuid is generated).
-func WithDAGID(id string) DAGOption { return func(d *DAG) { d.id = id } }
+// WithDAGID pins an explicit DAG ID (otherwise a uuid is generated). Once the
+// DAG is deleted (DeleteDAG), the ID can be submitted again, at any time: every
+// submission runs its own tasks.
+func WithDAGID(id string) DAGOption { return func(d *DAG) { d.id, d.pinned = id, true } }
 
 // WithLabels attaches immutable string tags to the workflow, fixed at creation
 // and persisted at Submit. Labels group workflows by topic so the history can be
@@ -144,6 +146,7 @@ func dedupeMatchers(ms []BPMatcher) []BPMatcher {
 // Submit() is one-shot.
 type DAG struct {
 	id            string
+	pinned        bool // id was set by WithDAGID, so an earlier DAG may have had it
 	steps         []*Step
 	stepMap       map[string]*Step
 	defaultPolicy *task.RetryPolicy
@@ -598,6 +601,12 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 			meta.ExitHandlers = append(meta.ExitHandlers, s.id)
 		}
 	}
+	// Per call, not submitID: a Submit whose outcome was uncertain may have
+	// run before the DAG was deleted and this *DAG submitted again.
+	var run string
+	if d.pinned {
+		run = uuid.NewString()
+	}
 	recs := make(map[string]StepRecord, len(d.steps))
 	ordered := make([]StepRecord, 0, len(d.steps))
 	for _, s := range d.steps {
@@ -629,6 +638,9 @@ func (d *DAG) Submit(ctx context.Context, wf *Workflow, opts ...SubmitOption) er
 			Policy:       s.policy,
 			Placement:    placement,
 			AddedAt:      now,
+		}
+		if run != "" {
+			rec.TaskID = stepTaskID(d.id, s.id, run)
 		}
 		if s.exit {
 			rec.ExitHandler = true
@@ -851,7 +863,8 @@ func (d *DAG) dispatchRoot(ctx context.Context, wf *Workflow, meta DAGMeta, id s
 // enqueueStep resolves Ref args against provided results + statuses (nil for
 // root-only calls), SigRef args against delivered signals and ExitOutcomeRef
 // args against outcome (DAGMeta.Outcome; "" before it is decided), then
-// publishes the task envelope via the Enqueuer.
+// publishes the task envelope via the Enqueuer. rec is the record as stored
+// once the step was marked running: it holds the task ID (task_id.go).
 // Returns any ResolveArgs error; a cascade-skip signal is a nil-error return
 // with the caller expected to mark the step skipped before calling.
 func enqueueStep(
@@ -888,7 +901,7 @@ func enqueueStep(
 		return err
 	}
 	envelope := task.Task{
-		ID:          rec.DAGID + ":" + rec.StepID,
+		ID:          rec.taskID(),
 		Name:        rec.FnName,
 		Payload:     payload,
 		EnqueuedAt:  time.Now().UTC(),
