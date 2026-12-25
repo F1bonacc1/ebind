@@ -824,12 +824,8 @@ func (d *DAG) dispatchRoot(ctx context.Context, wf *Workflow, meta DAGMeta, id s
 		runRev, err := wf.Store.PutStep(ctx, d.id, id, next, rev)
 		if err == nil {
 			recs[id] = next
-			if err := enqueueStep(ctx, wf.Enq, next, recs, nil, nil, sigSnap, ""); err != nil {
-				// Running but never enqueued: nothing would ever dispatch
-				// it (the scheduler and the sweep only dispatch pending
-				// steps). Put it back to pending; if that CAS loses, a
-				// concurrent writer (Cancel, Pause) owns the step now.
-				if _, rerr := wf.Store.PutStep(ctx, d.id, id, cur, runRev); rerr == nil {
+			if _, err := enqueueStep(ctx, wf.Enq, next, recs, nil, nil, sigSnap, ""); err != nil {
+				if putBackPending(ctx, wf, next, runRev) {
 					recs[id] = cur
 				}
 				return false
@@ -852,8 +848,8 @@ func (d *DAG) dispatchRoot(ctx context.Context, wf *Workflow, meta DAGMeta, id s
 // root-only calls), SigRef args against delivered signals and ExitOutcomeRef
 // args against outcome (DAGMeta.Outcome; "" before it is decided), then
 // publishes the task envelope via the Enqueuer.
-// Returns any ResolveArgs error; a cascade-skip signal is a nil-error return
-// with the caller expected to mark the step skipped before calling.
+// skip reports that nothing was enqueued because a step whose result an arg
+// requires failed or was skipped: the caller marks this step skipped too.
 func enqueueStep(
 	ctx context.Context,
 	enq Enqueuer,
@@ -863,29 +859,26 @@ func enqueueStep(
 	statuses map[string]StepStatus,
 	signals map[string]SignalRecord,
 	outcome DAGStatus,
-) error {
+) (skip bool, err error) {
 	var rawArgs []json.RawMessage
 	if err := json.Unmarshal(rec.ArgsJSON, &rawArgs); err != nil {
-		return fmt.Errorf("unmarshal args: %w", err)
+		return false, fmt.Errorf("unmarshal args: %w", err)
 	}
-	rawArgs, err := resolveExitOutcome(rawArgs, outcome)
+	rawArgs, err = resolveExitOutcome(rawArgs, outcome)
 	if err != nil {
-		return err
+		return false, err
 	}
 	resolved, skip, err := ResolveArgs(rawArgs, results, statuses, signals)
-	if err != nil {
-		return err
-	}
-	if skip {
-		return nil // caller handles cascade-skip via MarkSkipped
+	if err != nil || skip {
+		return skip, err
 	}
 	payload, err := json.Marshal(resolved)
 	if err != nil {
-		return err
+		return false, err
 	}
 	target, err := resolvePlacementTarget(rec, steps, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	envelope := task.Task{
 		ID:          rec.DAGID + ":" + rec.StepID,
@@ -897,7 +890,7 @@ func enqueueStep(
 		RetryPolicy: rec.Policy,
 		Target:      target,
 	}
-	return enq.Enqueue(ctx, envelope)
+	return false, enq.Enqueue(ctx, envelope)
 }
 
 // cloneMetaForHook copies the provisional meta's reference fields so a hook

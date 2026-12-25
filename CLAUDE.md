@@ -69,7 +69,7 @@ task/
 
 client/
   client.go              Client.New, Enqueue, EnqueueOpts, response routing
-  publish.go             publishTask: same-ID publish retries bounded by Options.DefaultTimeout
+  publish.go             publishTask: same-ID publish retries (natsretry) bounded by Options.DefaultTimeout
   task_id.go             EnqueueOptions.ID: validation, resolveDuplicate (Future of a repeated enqueue), waiter registry
   future.go              Future.Get + Await[T] generic helper
 
@@ -102,8 +102,9 @@ workflow/
   events.go              EventBus interface + Event types
   events_mem.go          Channel-based impl for tests
   events_nats.go         JetStream events impl
-  enqueuer.go            Enqueuer + LeaderElector interfaces
-  enqueuer_nats.go       JetStream task enqueuer
+  enqueuer.go            Enqueuer + LeaderElector interfaces; ResendingEnqueuer (optional, lets the sweep repair lost tasks)
+  enqueuer_nats.go       JetStream task enqueuer: same-ID publish retries (natsretry) for enqueueRetryFor
+  dispatch.go            the gap between "running" and the task's publish: dispatch, putBackPending, resendPass (sweep)
   workflow.go            Workflow coordinator struct; SubmitHook + UseSubmitHook
   nats.go                NewFromNATS convenience constructor
   step.go                Step + StepOption
@@ -123,6 +124,9 @@ workflow/
   await.go               Await[T] via KV WatchResult + DAGInfo (reads through Snapshot)
   snapshot.go            Snapshot (#44): DAGSnapshot, optional DAGSnapshotter, leader-confirmed not-found retry, WatchDAG fallback; MemStore.SnapshotDAG
   query.go               ListDAGsByLabels + MatchesLabels — query history by immutable label
+
+internal/natsretry/
+  retry.go               Do/PublishTask: retry transient JetStream failures, always under one Nats-Msg-Id
 
 internal/testutil/
   harness.go             SingleNode helper
@@ -164,6 +168,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/terminal_guard_test.go` (late/contradictory completion reports leave terminal steps and final DAGs unchanged; finalize from stored steps; sweep finalizes a lost last completion; event Nak/Ack settlement)
   - `workflow/input_test.go` (#46: round trip, encoded at `WithInput`, encode error and oversized input write nothing, counts toward `MaxSubmitBatch`, raw rerun, uncertain-commit retry, hook sees `InputSize`, a leftover input key is ignored, `ContextDAG.Input` incl. nil receiver, `DeleteDAG`, `Debug` prints size only)
   - `workflow/snapshot_test.go` (#44: contract on Mem, Nats, the Nats watch fallback and a store without `SnapshotDAG`; undecodable meta/step/signal names its key; >1024 subjects falls back; lagging replica retries, gives up without `ErrDAGNotFound`; no-responders retry; final meta ⇒ every step terminal under concurrent writes; `DAGInfo`/`Debug` error on an undecodable step). `snapshot_bench_test.go`: `BenchmarkDAGRead` (old list path vs Snapshot vs watch)
+  - `workflow/dispatch_test.go` (a running step always gets its task: publish failure puts it back and the redelivery dispatches it, also when the DAG is canceled meanwhile; stop mid-dispatch; the sweep sends a lost task in a running, pausing or finalizing DAG, once, never past the dedupe window, for an ended step or through an Enqueuer that can't dedupe)
   - `workflow/dynamic_finalize_test.go` (#62: a store whose `ListSteps` lists keys, then lets a step add a child and end, then reads values; step-added event, `maybeFinalize`, `decideExit` and the sweep's paused case never end the DAG with the child pending; `settledSteps`)
 - **Integration** — real in-process NATS via `embed.StartNode`:
   - `client/enqueue_test.go` (lost ack via `testutil.Proxy.DropReplies` stores the task once and its Future resolves; stream back before the timeout; DefaultTimeout bounds the call; closed connection and Client.Close end it early)
@@ -172,6 +177,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/exclusive_nats_test.go` (Submit races on one key through NatsStore: first claim and takeover; delete + pinned resubmit)
   - `workflow/store_noresponders_test.go` (CreateDAG and CompleteStep retry `no responders` while the KV stream has no subjects, give up after `noRespondersRetryFor`, never retry an uncertain commit)
   - `workflow/dynamic_finalize_integration_test.go` (#62: chains of 30 dynamic steps, each adding the next, with and without an exit handler: every DAG ends done with every step done)
+  - `workflow/dispatch_integration_test.go` (scheduler dies between running and publish; task stream takes no tasks for 7s; sweeps of 3 schedulers never run a healthy step twice; lost ack through `NatsEnqueuer`)
   - `workflow/input_integration_test.go` (#46: a root and a dynamic step read the input from context, `DeleteDAG` removes the key, the input survives a server restart)
   - `workflow/exit_handler_integration_test.go` (Cancel while a step runs: the exit handler runs once after it, the DAG is finalizing meanwhile, the exclusive key is held until the DAG is final)
   - `worker/worker_test.go`, `workflow/integration_test.go`, `workflow/breakpoint_integration_test.go`, `workflow/signal_integration_test.go`, `workflow/scope_integration_test.go`
@@ -191,6 +197,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `e2e/control_ops_e2e_test.go` (back-to-back Submit/Pause/Resume/Cancel/Signal at R=3 read their own writes)
   - `e2e/snapshot_e2e_test.go` (#44 at R=3 with a follower restart: final meta ⇒ every step terminal from every node; read right after each create never `ErrDAGNotFound`; `BenchmarkSnapshotCluster`)
   - `e2e/enqueue_failover_e2e_test.go` (enqueue with no caller retry across 3 kills of the task stream's leader: no call fails, every task is stored once, also when a caller enqueues its own ID twice)
+  - `e2e/dispatch_failover_e2e_test.go` (steps released while the task stream's leader is killed, 4 rounds: every DAG ends done, every exit handler runs once)
   - `e2e/lease_e2e_test.go` (heartbeat lease across a kill of the worker's node and of its consumer leader; dead-worker takeover)
   - The nightly runs them with `make test-e2e-patched`: nats-server with `e2e/patches/*.patch` applied (`e2e/patches/apply.sh` copies the module, patches it, and points an alternate go.mod at it via `-modfile`). Each patch fixes a race that is nats-server's own (nats-io/nats-server#8859: `applyStreamMsgOp` reads a map unlocked) and that `-race` would otherwise report. ebind's go.mod, `make test`, PR CI and users keep the stock server. A patch that stops applying after a nats-server bump fails the nightly on purpose: delete it if the upstream issue is fixed, else regenerate it. Never move a patch into go.mod: a `replace` there doesn't reach ebind's users.
 
@@ -304,12 +311,12 @@ JetStream dedupe uses `Nats-Msg-Id`. For ad-hoc `client.Enqueue`, the ID is the 
 A lost publish ack looks the same as a publish that never arrived, and every
 `Enqueue` call makes a new uuid, so a caller's own retry stores a second task
 that JetStream cannot recognize. `client.publishTask` therefore retries inside
-the call, always with the same `Nats-Msg-Id`, until `Options.DefaultTimeout`
+the call (`natsretry.PublishTask`, which the scheduler's `NatsEnqueuer` shares), always with the same `Nats-Msg-Id`, until `Options.DefaultTimeout`
 (default 10s). Invariants:
 - **Never generate the ID inside the retry loop.**
 - **`duplicate message id is in process` (10158) is retried, not returned**: it
   means our own earlier attempt is still committing.
-- Only listed transient errors are retried (`retryablePublish`); a closed
+- Only listed transient errors are retried (`natsretry.retryable`); a closed
   connection or a refused message fails at once. Client.Close ends the loop.
 - An error after a lost ack says the task may have been stored. The timeout
   must stay below the stream's `DuplicateWindow`.
@@ -331,11 +338,40 @@ the first one's `ReplyTo`; a Future that only waits could hang forever.
   the same stream, and a match would make JetStream drop the step.
 - Several Futures may wait for one ID; `deliver` resolves all of them.
 
+### A running step always has a task
+Dispatch is two writes to two streams that nothing commits together: the step
+record becomes `running` (first, because that CAS is what Cancel, Pause and
+the breakpoints race against), then the task is published. A step left between
+them had no task, and nothing looked at it again: the scheduler and the sweep
+dispatch only pending steps. One ordinary failover of the task stream's leader
+was enough to leave a DAG running, or finalizing, forever. Invariants
+(`workflow/dispatch.go`):
+- **A failed dispatch puts the step back to pending** (`putBackPending`, a CAS
+  on the revision the running write returned), and the error reaches
+  `settleEvent`, so the event is redelivered. Never return from a dispatch
+  error with the step still running. It clears `StartedAt`, and cancels the
+  step if the DAG was canceled meanwhile (the scheduler ignores canceled DAGs,
+  so awaiters would hang).
+- **Once a step is running its dispatch is finished**, on a context detached
+  from the scheduler's (`detach`).
+- **The sweep sends the tasks of running steps again** (`resendPass`), in
+  running, pausing and finalizing DAGs: the repair for a process that died
+  between the two writes. It can't tell such a step from a healthy one, so it
+  relies on the msg-id dedupe, and therefore (1) never sends for a step older
+  than 4/5 of the task stream's `DuplicateWindow`, (2) reads the step from the
+  leader first: a restarted server rebuilds its dedupe window only from
+  messages still in the stream, so it no longer knows an acked task, (3) needs
+  an Enqueuer that dedupes (`ResendingEnqueuer`; a plain one is never asked to
+  send twice).
+- **Known gap**: a crash there followed by no leader sweep for 4 minutes (every
+  scheduler down, or `SweepInterval` too long) leaves the step running. So does
+  a task lost later from the stream (purged, or expired by `TaskMaxAge`).
+
 ### Scheduler serialization
 Within one scheduler instance, `mu` serializes event handling. Across instances, JetStream's durable consumer gives one delivery per event. The `LeaderElector` adds a third guard (non-leaders Nak) but is not required for correctness — KV CAS + dedupe suffice.
 
 ### Sweep on leader acquisition
-When `IsLeader()` flips false→true, the scheduler sweeps all running DAGs and re-enqueues any stranded ready steps; it repeats every `SweepInterval` (60s) while leadership is held. In a running DAG it also finalizes the meta when every step is terminal (`maybeFinalize`): the repair for a lost last completion event. Defaults: 5s poll, 60s sweep timeout. Overlap-guarded.
+When `IsLeader()` flips false→true, the scheduler sweeps all running DAGs and re-enqueues any stranded ready steps; it repeats every `SweepInterval` (60s) while leadership is held. It also sends the task of a running step that never got one ("A running step always has a task" above). In a running DAG it also finalizes the meta when every step is terminal (`maybeFinalize`): the repair for a lost last completion event. Defaults: 5s poll, 60s sweep timeout. Overlap-guarded.
 
 ### Terminal is final; a completion event is a wake-up, not the truth
 A terminal step record (done, failed, skipped, canceled) and a final DAG meta

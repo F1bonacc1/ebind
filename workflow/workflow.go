@@ -21,10 +21,13 @@ type Workflow struct {
 	// On a false→true leadership edge it runs a sweep immediately. Default 5s.
 	SweepCheckInterval time.Duration
 	// SweepInterval is the cadence of periodic repair sweeps while this node
-	// stays leader (stranded-step re-enqueue, pausing→paused recovery,
+	// stays leader (stranded-step enqueue, pausing→paused recovery,
 	// paused finalize, orphaned-hold release). A sweep lists every DAG meta
 	// and every step of each non-terminal DAG, so this bounds the steady-state
-	// repair cost; keep it well above SweepCheckInterval. Default 60s.
+	// repair cost; keep it well above SweepCheckInterval, and well below the
+	// task stream's DuplicateWindow (default 5m): a step whose scheduler died
+	// before enqueueing its task is repaired only within that window. Default
+	// 60s.
 	SweepInterval time.Duration
 	// SweepTimeout is the max wall-clock a single sweep may take. Default 60s.
 	SweepTimeout time.Duration

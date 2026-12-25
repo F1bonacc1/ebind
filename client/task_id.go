@@ -56,7 +56,7 @@ func validateTaskID(id string) error {
 // one; when it is still queued, a response not found here reaches fut through
 // the consumer. Both reads go to the stream leader (no AllowDirect).
 func (c *Client) resolveDuplicate(ctx context.Context, fut *Future, replyTo string, seq uint64) error {
-	_, err := c.retry(ctx, func(ctx context.Context) error {
+	err := c.retry(ctx, func(ctx context.Context) error {
 		queued, err := c.queuedTask(ctx, seq)
 		if err != nil {
 			return err
