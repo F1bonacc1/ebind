@@ -92,7 +92,7 @@ workflow/
   errors.go              ErrStepFailed, ErrStepSkipped sentinels
   ref.go                 Ref type + ResolveArgs (pure substitution)
   state.go               DAGState + MarkDone/MarkFailed/MarkSkipped (pure)
-  store.go               StateStore interface (GetMetaLatest: leader read; CreateDAG: atomic DAG create; CompleteStep: atomic step+result) + DAGChange (WatchDAG stream item)
+  store.go               StateStore interface (GetMetaLatest, GetStepLatest: leader reads; CreateDAG: atomic DAG create; CompleteStep: atomic step+result) + DAGChange (WatchDAG stream item)
   store_mem.go           In-memory impl (tests + exported for external use)
   store_nats.go          JetStream KV impl
   store_nats_snapshot.go NatsStore.SnapshotDAG: one batch direct get (multi_last) of meta+steps+signals; watch fallback on 413/truncation; no-responders retry
@@ -153,6 +153,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `workflow/breakpoint_runtime_test.go` (arm/disarm, fence tokens, stale-meta stores, sweep repair), `workflow/breakpoint_race_test.go` (arm vs. completion, 500 interleavings)
   - `workflow/signal_test.go` (pure gate/ResolveArgs tests + fakes-driven Signal/scheduler tests)
   - `workflow/scope_test.go` (scope prefixing/nesting, scope option order, scope-name and step-ID validation, nothing persisted on rejection)
+  - `workflow/control_stale_test.go` (Pause/Resume/Cancel/Signal against a replica behind the leader: right after each other and right after Submit, meta and steps lagging separately; an unknown DAG is still `ErrDAGNotFound`)
   - `workflow/submit_atomic_test.go` (create failure, lost commit reply + retry, ctx canceled before/after commit, root enqueue failure, size limit)
   - `workflow/step_result_test.go` (a done step always has its result: failed result write leaves the step not done, duplicate success keeps the first result, replay repairs a missing result, stale commit retries)
   - `workflow/exclusive_test.go` (held while running/pausing/paused/StartPaused, takeover after done/failed/canceled or a missing holder, DeleteDAG frees, LatestForKey, several keys, submit hook, uncertain-commit retry, 50-way race)
@@ -183,6 +184,7 @@ cmd/ebctl/               operator CLI (cobra)
   - `e2e/atomic_submit_e2e_test.go` (900-step Submits across a KV stream-leader kill: every DAG complete or absent)
   - `e2e/exclusive_key_e2e_test.go` (a paused holder keeps its key while contenders hammer it through a leader kill; takeover race with the old leader down: one winner, no loser DAG)
   - `e2e/exit_handler_e2e_test.go` (KV stream leader killed between the last step's completion and the exit dispatch, natural end and after Cancel: the exit handler runs exactly once with the right outcome)
+  - `e2e/control_ops_e2e_test.go` (back-to-back Submit/Pause/Resume/Cancel/Signal at R=3 read their own writes)
   - `e2e/snapshot_e2e_test.go` (#44 at R=3 with a follower restart: final meta ⇒ every step terminal from every node; read right after each create never `ErrDAGNotFound`; `BenchmarkSnapshotCluster`)
   - `e2e/lease_e2e_test.go` (heartbeat lease across a kill of the worker's node and of its consumer leader; dead-worker takeover)
   - The nightly runs them with `make test-e2e-patched`: nats-server with `e2e/patches/*.patch` applied (`e2e/patches/apply.sh` copies the module, patches it, and points an alternate go.mod at it via `-modfile`). Each patch fixes a race that is nats-server's own (nats-io/nats-server#8859: `applyStreamMsgOp` reads a map unlocked) and that `-race` would otherwise report. ebind's go.mod, `make test`, PR CI and users keep the stock server. A patch that stops applying after a nats-server bump fails the nightly on purpose: delete it if the upstream issue is fixed, else regenerate it. Never move a patch into go.mod: a `replace` there doesn't reach ebind's users.
@@ -608,7 +610,24 @@ Invariants:
 
 ### KV reads are direct-get — no read-your-writes
 NATS JetStream KV `Get` is a *direct get*: hardcoded `AllowDirect: true` on the bucket stream, served by any in-sync replica via a queue group, not just the leader. A `Create`/`Update` commits at quorum (leader + 1 of 2 followers); the third replica applies a beat later. So a `Get` issued immediately after a write can be answered by a lagging replica and return a stale value — including `ErrKeyNotFound`/`ErrStepNotFound` for a key that definitely exists. The window is widest right after a node restart (the rejoined replica is back in the direct-get pool but a hair behind). **Never read-back-after-write to recover a revision** — `StateStore.PutStep`/`PutMeta` should return the new revision (as `kv.Create`/`kv.Update` do) and callers CAS from it directly. When a decision needs the latest meta (runtime
-breakpoints), use `GetMetaLatest`, a leader read. Writes/CAS are strongly consistent (leader-served, quorum); only this relaxed read path needs care. See `workflow/dag.go::Submit` and the `Step_PutReturnsUsableRevision` store contract.
+breakpoints, control calls), use `GetMetaLatest`, a leader read. Writes/CAS are strongly consistent (leader-served, quorum); only this relaxed read path needs care. See `workflow/dag.go::Submit` and the `Step_PutReturnsUsableRevision` store contract.
+
+### Control calls decide from the leader
+`Pause`, `Resume`, `Cancel` and `Signal` read meta with `GetMetaLatest`, and
+the first three read each step they may write with `GetStepLatest`. A CAS only
+catches a stale read that leads to a write; a stale read that leads to doing
+nothing is silent. With direct gets, `Resume` right after `Pause` saw `running`,
+took its idempotent branch and returned nil with the DAG still paused (~3% of
+back-to-back calls at R=3), and a call right after `Submit` returned
+`ErrDAGNotFound`. Invariants:
+- **Never skip a step because of a listed value.** `ListSteps` takes keys from
+  the leader but values from direct gets. Only a terminal record is known to be
+  current; `Held` in either direction is not.
+- `fencePendingSteps(trustHeld)`: `Pause` passes false. The scheduler passes
+  true, since it runs on every completion of a draining DAG and one leader read
+  per held step there would be costly.
+- `GetStep`, `GetMeta` and `Snapshot` stay relaxed on purpose: status polling
+  must not load the leader.
 
 ### A done step always has its result; the result never changes
 `OnStepDone` commits the step record (`done`) and the result with one

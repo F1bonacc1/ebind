@@ -9,7 +9,17 @@ import "context"
 // The interface is designed so the scheduler logic remains pure — all IO flows
 // through StateStore, EventBus, and Enqueuer. Tests use store_mem.go fakes.
 type StateStore interface {
+	// GetStep returns a step record. On a clustered KV it is a direct get that
+	// a lagging replica may answer: right after a write, even one by the same
+	// caller, it can return the previous record or ErrStepNotFound.
 	GetStep(ctx context.Context, dagID, stepID string) (StepRecord, uint64, error)
+	// GetStepLatest is GetStep with read-your-writes: it never returns a
+	// record older than the last committed write (like GetMetaLatest, it
+	// costs a round trip to the stream leader). Used by the control calls
+	// (Pause, Resume, Cancel), where skipping a step because of an old record
+	// would be a silent failure: a CAS only catches a stale read that leads
+	// to a write.
+	GetStepLatest(ctx context.Context, dagID, stepID string) (StepRecord, uint64, error)
 	// PutStep writes rec and returns the new revision. On a clustered KV the
 	// returned revision lets a caller CAS-update the record again without a
 	// read-back — a read-back can be served a stale value by a lagging replica
@@ -37,7 +47,8 @@ type StateStore interface {
 	// is a direct get that a lagging replica may answer; GetMetaLatest asks
 	// the stream leader, so it costs a leader round trip. Used where a stale
 	// ArmedMatchers set could dispatch a step a runtime ArmBreakpoints has
-	// already fenced (see ArmBreakpoints), and for read-modify-write of meta.
+	// already fenced (see ArmBreakpoints), and by the control calls (Pause,
+	// Resume, Cancel, Signal), which decide from the DAG's status.
 	GetMetaLatest(ctx context.Context, dagID string) (DAGMeta, uint64, error)
 	PutMeta(ctx context.Context, dagID string, meta DAGMeta, expectedRev uint64) error
 	// CreateDAG creates a DAG's meta, all of its step records, its input

@@ -73,6 +73,11 @@ func (s *MemStore) GetStep(_ context.Context, dagID, stepID string) (StepRecord,
 	return e.rec, e.rev, nil
 }
 
+// GetStepLatest is GetStep: MemStore reads are always current.
+func (s *MemStore) GetStepLatest(ctx context.Context, dagID, stepID string) (StepRecord, uint64, error) {
+	return s.GetStep(ctx, dagID, stepID)
+}
+
 func (s *MemStore) PutStep(_ context.Context, dagID, stepID string, rec StepRecord, expectedRev uint64) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

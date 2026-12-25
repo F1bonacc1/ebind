@@ -27,7 +27,7 @@ import (
 // already pausing/paused, done, failed, or canceled).
 func Pause(ctx context.Context, wf *Workflow, dagID string) error {
 	for attempt := 0; attempt < 5; attempt++ {
-		meta, rev, err := wf.Store.GetMeta(ctx, dagID)
+		meta, rev, err := wf.Store.GetMetaLatest(ctx, dagID)
 		if err != nil {
 			return err
 		}
@@ -35,7 +35,7 @@ func Pause(ctx context.Context, wf *Workflow, dagID string) error {
 			return fmt.Errorf("ebind: cannot pause DAG %s: status is %s: %w", dagID, meta.Status, ErrDAGNotRunning)
 		}
 
-		inFlight, err := fencePendingSteps(ctx, wf.Store, dagID)
+		inFlight, err := fencePendingSteps(ctx, wf.Store, dagID, false)
 		if err != nil {
 			return err
 		}
@@ -70,7 +70,14 @@ func Pause(ctx context.Context, wf *Workflow, dagID string) error {
 // If the loop cannot stabilize within 5 passes (sustained concurrent writes),
 // it conservatively reports in-flight so callers treat the DAG as draining —
 // the next completion event or sweep retries the fence.
-func fencePendingSteps(ctx context.Context, store StateStore, dagID string) (bool, error) {
+//
+// trustHeld says whether a listed Held may be believed. The listed values are
+// direct gets, and a replica behind a Resume still shows the hold it released,
+// so Pause passes false and checks each step on the leader once. The scheduler
+// passes true: it runs on every completion of a DAG that Pause has already
+// fenced, only to catch steps added since.
+func fencePendingSteps(ctx context.Context, store StateStore, dagID string, trustHeld bool) (bool, error) {
+	held := map[string]bool{} // steps this call saw held on the leader, or held itself
 	for pass := 0; pass < 5; pass++ {
 		steps, err := store.ListSteps(ctx, dagID)
 		if err != nil {
@@ -83,12 +90,15 @@ func fencePendingSteps(ctx context.Context, store StateStore, dagID string) (boo
 				inFlight = true
 				continue
 			}
-			if snap.Status != StatusPending || snap.Held || snap.ExitHandler {
+			if snap.Status != StatusPending || snap.ExitHandler {
 				// Exit handlers are never held: they can't run before the
 				// outcome is decided, and a finalizing DAG can't be paused.
 				continue
 			}
-			rec, rev, err := store.GetStep(ctx, dagID, snap.StepID)
+			if held[snap.StepID] || (trustHeld && snap.Held) {
+				continue
+			}
+			rec, rev, err := store.GetStepLatest(ctx, dagID, snap.StepID)
 			if err != nil {
 				return false, err
 			}
@@ -96,7 +106,11 @@ func fencePendingSteps(ctx context.Context, store StateStore, dagID string) (boo
 				inFlight = true
 				continue
 			}
-			if rec.Status != StatusPending || rec.Held {
+			if rec.Status != StatusPending {
+				continue
+			}
+			if rec.Held {
+				held[snap.StepID] = true
 				continue
 			}
 			rec.Held = true
@@ -108,6 +122,7 @@ func fencePendingSteps(ctx context.Context, store StateStore, dagID string) (boo
 				}
 				return false, err
 			}
+			held[snap.StepID] = true
 			changed = true
 		}
 		if !changed {
@@ -133,7 +148,7 @@ func fencePendingSteps(ctx context.Context, store StateStore, dagID string) (boo
 // canceled) or does not exist.
 func Resume(ctx context.Context, wf *Workflow, dagID string) error {
 	for attempt := 0; attempt < 5; attempt++ {
-		meta, rev, err := wf.Store.GetMeta(ctx, dagID)
+		meta, rev, err := wf.Store.GetMetaLatest(ctx, dagID)
 		if err != nil {
 			return err
 		}
@@ -182,11 +197,15 @@ func releaseHeldSteps(ctx context.Context, wf *Workflow, dagID string) error {
 		return err
 	}
 	for _, rec := range steps {
-		if !rec.Held {
+		// The listed values are direct gets: a replica behind the Pause does
+		// not show Held yet, and a step skipped here stays held until the
+		// sweep's orphan repair. Only a terminal record is known to be
+		// current, so every other step is checked on the leader.
+		if rec.IsTerminal() {
 			continue
 		}
 		for attempt := 0; attempt < 5; attempt++ {
-			cur, rev, err := wf.Store.GetStep(ctx, dagID, rec.StepID)
+			cur, rev, err := wf.Store.GetStepLatest(ctx, dagID, rec.StepID)
 			if err != nil {
 				return err
 			}
