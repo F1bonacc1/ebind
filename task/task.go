@@ -22,7 +22,10 @@ type Task struct {
 }
 
 type Response struct {
-	TaskID      string          `json:"task_id"`
+	TaskID string `json:"task_id"`
+	// EnqueuedAt is the task's own EnqueuedAt: it tells apart the responses of
+	// two tasks that used the same ID at different times.
+	EnqueuedAt  time.Time       `json:"enqueued_at,omitzero"`
 	Result      json.RawMessage `json:"result,omitempty"`
 	Error       *TaskError      `json:"error,omitempty"`
 	Attempts    int             `json:"attempts"`

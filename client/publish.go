@@ -36,19 +36,32 @@ const (
 // publishTask publishes an encoded task and retries transient failures until
 // the client's timeout. Every attempt carries the task's ID as Nats-Msg-Id,
 // so when an earlier attempt was stored and only its ack was lost, JetStream
-// drops the copy and acks it. Only this loop can retry safely: a caller who
-// calls Enqueue again makes a new task with a new ID.
-func (c *Client) publishTask(id, subject string, body []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
-	defer cancel()
+// drops the copy and acks it. Without EnqueueOptions.ID only this loop can
+// retry safely: calling Enqueue again makes a new task with a new ID.
+func (c *Client) publishTask(ctx context.Context, id, subject string, body []byte) (*jetstream.PubAck, error) {
+	var ack *jetstream.PubAck
+	maybeStored, err := c.retry(ctx, func(ctx context.Context) (err error) {
+		ack, err = c.js.Publish(ctx, subject, body, jetstream.WithMsgID(id))
+		return err
+	})
+	if err != nil && maybeStored {
+		return nil, fmt.Errorf("%w (no ack for task %s: it may have been stored and may still run)", err, id)
+	}
+	return ack, err
+}
+
+// retry runs op until it succeeds, fails permanently, ctx ends or the client
+// is closed. Each attempt gets its own share of the client's timeout.
+// maybeStored reports whether any attempt ended with its outcome unknown.
+func (c *Client) retry(ctx context.Context, op func(ctx context.Context) error) (maybeStored bool, last error) {
 	perAttempt := min(max(c.timeout/4, minPublishAttempt), maxPublishAttempt)
 	backoff := publishBackoffMin
-	maybeStored := false
-	var last error
 	for {
-		err := c.publishOnce(ctx, perAttempt, id, subject, body)
+		actx, cancel := context.WithTimeout(ctx, perAttempt)
+		err := op(actx)
+		cancel()
 		if err == nil {
-			return nil
+			return maybeStored, nil
 		}
 		maybeStored = maybeStored || outcomeUnknown(err)
 		if last == nil || ctx.Err() == nil {
@@ -57,28 +70,17 @@ func (c *Client) publishTask(id, subject string, body []byte) error {
 			last = err
 		}
 		if !retryablePublish(err) {
-			break
+			return maybeStored, last
 		}
 		select {
 		case <-ctx.Done():
+			return maybeStored, last
 		case <-c.closed:
+			return maybeStored, last
 		case <-time.After(backoff):
 			backoff = min(2*backoff, publishBackoffMax)
-			continue
 		}
-		break
 	}
-	if maybeStored {
-		return fmt.Errorf("%w (no ack for task %s: it may have been stored and may still run)", last, id)
-	}
-	return last
-}
-
-func (c *Client) publishOnce(ctx context.Context, timeout time.Duration, id, subject string, body []byte) error {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	_, err := c.js.Publish(ctx, subject, body, jetstream.WithMsgID(id))
-	return err
 }
 
 // retryablePublish reports whether sending the same publish again can

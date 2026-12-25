@@ -21,7 +21,8 @@ import (
 
 // TestEnqueueAcrossLeaderKill enqueues without any retry of its own while the
 // task stream's leader is killed and restarted. Every call must succeed (the
-// client retries under one task ID) and every task must be stored once. No
+// client retries under one task ID) and every task must be stored once, also
+// when the caller enqueues the same EnqueueOptions.ID again. No
 // worker runs, so all stored copies stay countable.
 func TestEnqueueAcrossLeaderKill(t *testing.T) {
 	c := startClusterWithRetry(t)
@@ -59,6 +60,20 @@ func TestEnqueueAcrossLeaderKill(t *testing.T) {
 		slowest time.Duration
 		wg      sync.WaitGroup
 	)
+	// Odd producers choose the ID and enqueue it twice, as a caller retrying
+	// after an unknown outcome does.
+	enqueue := func(p, i int) (string, error) {
+		if p%2 == 0 {
+			return client.EnqueueAsync(cli, eInc, i)
+		}
+		id := fmt.Sprintf("p%d-%d", p, i)
+		for range 2 {
+			if _, err := client.EnqueueOpts(cli, eInc, client.EnqueueOptions{ID: id}, i); err != nil {
+				return "", err
+			}
+		}
+		return id, nil
+	}
 	stop := make(chan struct{})
 	for p := range producers {
 		wg.Add(1)
@@ -71,7 +86,7 @@ func TestEnqueueAcrossLeaderKill(t *testing.T) {
 				case <-time.After(10 * time.Millisecond):
 				}
 				start := time.Now()
-				id, err := client.EnqueueAsync(cli, eInc, i)
+				id, err := enqueue(p, i)
 				took := time.Since(start)
 				mu.Lock()
 				slowest = max(slowest, took)

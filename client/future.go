@@ -12,6 +12,9 @@ import (
 type Future struct {
 	id string
 	ch chan *task.Response
+	// err ends every wait: no response will come. Set only before the Future
+	// is returned to the caller.
+	err error
 }
 
 func (f *Future) ID() string { return f.id }
@@ -48,6 +51,9 @@ func (f *Future) GetRaw(ctx context.Context) (json.RawMessage, error) {
 }
 
 func (f *Future) wait(ctx context.Context) (*task.Response, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
 	select {
 	case resp, ok := <-f.ch:
 		if !ok {

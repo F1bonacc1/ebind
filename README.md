@@ -457,7 +457,8 @@ See [CLAUDE.md](./CLAUDE.md) for the full architectural walk-through.
 
 | Concern | Handled by |
 |---|---|
-| Safe enqueue across failover | `Enqueue` retries a lost ack or a leader change under one task ID, so the task is stored once; `client.Options.DefaultTimeout` (default 10s) bounds the call. An error after a lost ack says the task may have been stored: enqueuing again then makes a second task |
+| Safe enqueue across failover | `Enqueue` retries a lost ack or a leader change under one task ID, so the task is stored once; `client.Options.DefaultTimeout` (default 10s) bounds the call. An error after a lost ack says the task may have been stored: enqueuing again then makes a second task, unless you set `client.EnqueueOptions.ID` |
+| Safe retry by the caller | `client.EnqueueOpts` with your own `EnqueueOptions.ID` (an order number, say): a repeat within the 5-min dedupe window adds no task and returns the first one's result. After a restart, reuse `client.Options.ClientID` to receive it |
 | At-least-once delivery | JetStream `AckExplicitPolicy`, unlimited redelivery; the worker ends every task |
 | Exactly-one enqueue on retries | JetStream `Nats-Msg-Id` dedupe with 5-min window |
 | State consistency | NATS KV `Update(key, val, expectedRev)` CAS |
