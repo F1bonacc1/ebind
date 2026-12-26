@@ -107,8 +107,12 @@ type DAGMeta struct {
 //     Step waits until each is terminal; failure never causes cascade.
 //     Populated by AfterAny() options.
 type StepRecord struct {
-	DAGID        string          `json:"dag_id"`
-	StepID       string          `json:"step_id"`
+	DAGID  string `json:"dag_id"`
+	StepID string `json:"step_id"`
+	// TaskID is the ID of the step's task, and its Nats-Msg-Id. Empty for the
+	// default, "<dag_id>:<step_id>"; set for the steps of a DAG with a pinned
+	// ID. Fixed when the record is created. See task_id.go.
+	TaskID       string          `json:"task_id,omitempty"`
 	FnName       string          `json:"fn_name"`
 	ArgsJSON     json.RawMessage `json:"args_json"` // JSON array; may contain Refs
 	Deps         []string        `json:"deps,omitempty"`

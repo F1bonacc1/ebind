@@ -29,8 +29,9 @@ const maxTaskIDLen = 256
 
 // validateTaskID checks a caller's task ID. The ID becomes one token of the
 // response subject, hence no '.', '*', '>' or space. ':' is refused because
-// DAG steps use "<dag_id>:<step_id>" as their task ID in the same stream: a
-// caller's task with such an ID would make JetStream drop the step.
+// every DAG step's task ID has one ("<dag_id>:<step_id>", or that and
+// ":<run>") and goes to the same stream: a caller's task with such an ID would
+// make JetStream drop the step.
 func validateTaskID(id string) error {
 	if len(id) > maxTaskIDLen {
 		return fmt.Errorf("%w: %d bytes, at most %d allowed", ErrInvalidTaskID, len(id), maxTaskIDLen)

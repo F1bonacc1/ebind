@@ -499,11 +499,12 @@ func (s *Scheduler) enqueueReady(ctx context.Context, state *DAGState, ready []s
 		return err
 	}
 	for _, id := range ready {
-		rec := state.Steps[id]
 		// Transition to running in the store (CAS). If a concurrent writer
 		// (e.g. workflow.Cancel) already wrote a terminal status, we must not
-		// enqueue the step — our snapshot of rec is stale.
-		running, rev, err := s.writeStatus(ctx, state.Meta.ID, id, StatusRunning)
+		// enqueue the step — our snapshot of it is stale. Dispatch the record
+		// as stored, not the snapshot: it holds the task ID that any other
+		// dispatcher of this step uses.
+		rec, rev, err := s.writeStatus(ctx, state.Meta.ID, id, StatusRunning)
 		if err != nil {
 			if errors.Is(err, errStepNotEnqueueable) {
 				continue
@@ -513,12 +514,11 @@ func (s *Scheduler) enqueueReady(ctx context.Context, state *DAGState, ready []s
 		// Keep the in-memory view in step with the write: a later
 		// ReadyToRun in the same pass (advanceExit) must not dispatch the
 		// step again.
-		rec.Status = StatusRunning
 		state.Steps[id] = rec
 		if err := s.dispatch(ctx, state, rec, results, statuses, s.wf.Enq); err != nil {
 			// Running with no task: nothing would dispatch it again. rev 0
 			// means another scheduler marked it running, and owns it.
-			if rev != 0 && putBackPending(ctx, s.wf, running, rev) {
+			if rev != 0 && putBackPending(ctx, s.wf, rec, rev) {
 				rec.Status = StatusPending
 				state.Steps[id] = rec
 			}

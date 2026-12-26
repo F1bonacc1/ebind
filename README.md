@@ -462,6 +462,7 @@ See [CLAUDE.md](./CLAUDE.md) for the full architectural walk-through.
 | Safe retry by the caller | `client.EnqueueOpts` with your own `EnqueueOptions.ID` (an order number, say): a repeat within the 5-min dedupe window adds no task and returns the first one's result. After a restart, reuse `client.Options.ClientID` to receive it |
 | At-least-once delivery | JetStream `AckExplicitPolicy`, unlimited redelivery; the worker ends every task |
 | Exactly-one enqueue on retries | JetStream `Nats-Msg-Id` dedupe with 5-min window |
+| Rerun under the same DAG ID | `workflow.DeleteDAG`, then `Submit` with the same `WithDAGID`, at any time: each submission runs its own tasks, and a task the deleted DAG left running can't complete the new one's steps. Needs this release in the submitter and in every worker |
 | State consistency | NATS KV `Update(key, val, expectedRev)` CAS |
 | All-or-nothing `Submit` | Meta and every step record commit in one JetStream atomic batch: nil means the whole DAG exists, an error means none of it does (`ErrSubmitUncertain`: retry the same `*DAG`, which converges). Up to 999 steps per DAG (`ErrDAGTooLarge`, `Workflow.MaxSubmitBatch`); needs nats-server 2.12+ |
 | Handler panics | `worker.Recover` middleware → `TaskError{Kind: "panic"}` |

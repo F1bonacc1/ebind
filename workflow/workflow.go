@@ -146,7 +146,7 @@ func (wf *Workflow) WithElector(le LeaderElector) *Workflow {
 // Hook returns a worker.StepHook that persists step outcomes to the store and
 // publishes completion events to the bus. Wire it into worker.Options.StepHook.
 func (wf *Workflow) Hook() *StepHook {
-	return &StepHook{store: wf.Store, bus: wf.Bus, maxErrBytes: wf.MaxStepErrorBytes}
+	return &StepHook{store: wf.Store, bus: wf.Bus, maxErrBytes: wf.MaxStepErrorBytes, log: wf.logger()}
 }
 
 // RunScheduler drives the scheduler loop — subscribes to completion events,

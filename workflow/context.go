@@ -47,6 +47,7 @@ type ContextDAG struct {
 	parentStep string
 	target     string
 	workerID   string
+	taskRun    string // the parent task's run (task_id.go), inherited by new steps
 
 	inputMu sync.Mutex
 	input   json.RawMessage // the DAG's input, once Input has read it
@@ -150,6 +151,9 @@ func (c *ContextDAG) StepOpts(id string, fn any, opts []StepOption, args ...any)
 		Placement:    placement,
 		AddedAt:      time.Now().UTC(),
 	}
+	if c.taskRun != "" {
+		rec.TaskID = stepTaskID(c.dagID, id, c.taskRun)
+	}
 	// CAS-create (rev=0 means "must not exist"). When a handler is retried —
 	// or redelivered because a concurrent subscriber joined the consumer during
 	// a claim flip — StepOpts may run again with the same id. Treat an existing
@@ -177,7 +181,8 @@ func (wf *Workflow) ContextMiddleware() worker.Middleware {
 	return func(next worker.Handler) worker.Handler {
 		return func(ctx context.Context, t *task.Task) ([]byte, error) {
 			if t.DAGID != "" {
-				cd := &ContextDAG{wf: wf, dagID: t.DAGID, parentStep: t.StepID, target: t.Target, workerID: t.WorkerID}
+				cd := &ContextDAG{wf: wf, dagID: t.DAGID, parentStep: t.StepID, target: t.Target, workerID: t.WorkerID,
+					taskRun: taskRun(t)}
 				ctx = context.WithValue(ctx, ctxKey{}, cd)
 			}
 			return next(ctx, t)
